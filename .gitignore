@@ -1,0 +1,5 @@
+/target/
+/data/
+/.env
+/strategy_config.toml
+*.log

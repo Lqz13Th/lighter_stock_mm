@@ -1,0 +1,455 @@
+use rust_decimal::Decimal;
+
+use super::state::*;
+
+impl Engine {
+    /// Deterministic normalized market transition shared by live and replay adapters.
+    pub fn apply_market(&mut self, event: &MarketEvent) {
+        let book = self.books.entry(event.instrument.clone()).or_default();
+        if matches!(event.kind, BookKind::Snapshot | BookKind::Bbo) {
+            book.bids.clear();
+            book.asks.clear();
+            book.initialized = true;
+            book.stale = false;
+        }
+        if event.kind == BookKind::Incremental
+            && book
+                .sequence
+                .zip(event.sequence_previous)
+                .is_some_and(|(old, previous)| old != previous)
+        {
+            book.stale = true;
+        }
+        apply_book_levels(&mut book.bids, &event.bids);
+        apply_book_levels(&mut book.asks, &event.asks);
+        book.sequence = event.sequence.or(book.sequence);
+        book.received_at_us = event.timestamp_us;
+    }
+
+    pub fn next_pair_id(&self) -> PairId {
+        self.pairs
+            .last_key_value()
+            .map_or(1, |(id, _)| id.saturating_add(1))
+    }
+
+    pub fn next_client_order_id(&self) -> ClientOrderId {
+        self.orders
+            .last_key_value()
+            .map_or(1, |(id, _)| id.saturating_add(1))
+    }
+
+    /// Pure deterministic transition. Call on a candidate clone before journaling.
+    pub fn apply(&mut self, event: &AccountEvent) -> Result<(), String> {
+        match event {
+            AccountEvent::BaselinePosition {
+                instrument, size, ..
+            } => {
+                self.baseline_positions.insert(instrument.clone(), *size);
+            }
+            AccountEvent::PairCreated {
+                id,
+                instrument,
+                quantity,
+                timestamp_us,
+            } => {
+                if *quantity <= Decimal::ZERO
+                    || self.pairs.contains_key(id)
+                    || self
+                        .pairs
+                        .last_key_value()
+                        .is_some_and(|(previous, _)| id <= previous)
+                {
+                    return Err("invalid quantity or duplicate pair ID".into());
+                }
+                self.pairs.insert(
+                    *id,
+                    OrderPair {
+                        id: *id,
+                        instrument: instrument.clone(),
+                        target_quantity: *quantity,
+                        created_at_us: *timestamp_us,
+                        bid: Leg::default(),
+                        ask: Leg::default(),
+                        completed_at_us: None,
+                    },
+                );
+            }
+            AccountEvent::OrderPlanned(order) => {
+                if order.client_id == 0
+                    || order.client_id >= (1u64 << 48)
+                    || self.orders.contains_key(&order.client_id)
+                    || order.quantity <= Decimal::ZERO
+                    || order.limit_price <= Decimal::ZERO
+                    || order.phase != OrderPhase::Planned
+                    || order.exchange_id.is_some()
+                    || order.reported_filled != Decimal::ZERO
+                {
+                    return Err("invalid order plan or reused client ID".into());
+                }
+                let pair = self.pairs.get_mut(&order.pair_id).ok_or("unknown pair")?;
+                let target = pair.target_quantity;
+                let leg = pair.leg(order.side);
+                if leg
+                    .attempts
+                    .iter()
+                    .any(|id| !self.orders[id].phase.terminal())
+                {
+                    return Err("previous leg attempt is unresolved".into());
+                }
+                // Do not replace from a terminal order's cumulative quantity until
+                // every execution has reached the ledger (REST/WS can arrive later).
+                let reported: Decimal = leg
+                    .attempts
+                    .iter()
+                    .map(|id| self.orders[id].reported_filled)
+                    .sum();
+                if reported != leg.filled || leg.filled + order.quantity > target {
+                    return Err("fill recovery incomplete or leg would overfill".into());
+                }
+                pair.leg_mut(order.side).attempts.push(order.client_id);
+                self.orders.insert(order.client_id, order.clone());
+            }
+            AccountEvent::OrderUpdated {
+                client_id,
+                exchange_id,
+                phase,
+                cumulative_filled,
+                timestamp_us,
+            } => {
+                let order = self
+                    .orders
+                    .get_mut(client_id)
+                    .ok_or("unknown client order ID")?;
+                if *cumulative_filled < Decimal::ZERO || *cumulative_filled > order.quantity {
+                    return Err("invalid cumulative fill".into());
+                }
+                if *timestamp_us >= order.updated_at_us {
+                    if let Some(old) = &order.exchange_id {
+                        if old != exchange_id {
+                            return Err("exchange identity changed".into());
+                        }
+                    }
+                    order.exchange_id = Some(exchange_id.clone());
+                    if !order.phase.terminal() {
+                        order.phase = *phase;
+                    }
+                    order.reported_filled = order.reported_filled.max(*cumulative_filled);
+                    order.updated_at_us = *timestamp_us;
+                }
+                let pending = self.pending_fills.values().cloned().collect::<Vec<_>>();
+                for fill in pending {
+                    if self.apply_known_fill(&fill)? {
+                        self.pending_fills.remove(&fill.key());
+                    }
+                }
+            }
+            AccountEvent::Fill(fill) => {
+                let key = fill.key();
+                if let Some(previous) = self.fills.get(&key) {
+                    if previous != fill {
+                        return Err("conflicting execution replay".into());
+                    }
+                    return Ok(());
+                }
+                if fill.quantity <= Decimal::ZERO || fill.price <= Decimal::ZERO {
+                    return Err("invalid execution quantity or price".into());
+                }
+                if !self.apply_known_fill(fill)? {
+                    self.pending_fills.insert(key.clone(), fill.clone());
+                }
+                self.fills.insert(key, fill.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_known_fill(&mut self, fill: &Fill) -> Result<bool, String> {
+        let id = fill
+            .client_id
+            .filter(|id| self.orders.contains_key(id))
+            .or_else(|| {
+                self.orders
+                    .values()
+                    .find(|o| o.exchange_id.as_deref() == Some(&fill.exchange_order_id))
+                    .map(|o| o.client_id)
+            });
+        let Some(id) = id else {
+            return Ok(false);
+        };
+        let order = &self.orders[&id];
+        let pair = self.pairs.get_mut(&order.pair_id).ok_or("pair missing")?;
+        if pair.instrument != fill.instrument || order.side != fill.side {
+            return Err("execution belongs to a different market/leg".into());
+        }
+        if order
+            .exchange_id
+            .as_ref()
+            .is_some_and(|known| known != &fill.exchange_order_id)
+        {
+            return Err("execution order identity mismatch".into());
+        }
+        let target = pair.target_quantity;
+        let leg = pair.leg_mut(fill.side);
+        if leg.filled + fill.quantity > target {
+            return Err("pair leg overfill".into());
+        }
+        leg.filled += fill.quantity;
+        leg.notional += fill.quantity * fill.price;
+        leg.fee_quote += fill.fee_quote;
+        leg.fee_raw = leg.fee_raw.saturating_add(fill.fee_raw);
+        if fill.fee_raw != 0 {
+            leg.fee_known = false;
+        }
+        if pair.complete() {
+            pair.completed_at_us = Some(pair.completed_at_us.unwrap_or(0).max(fill.timestamp_us));
+        }
+        Ok(true)
+    }
+
+    pub fn metrics(&self) -> PairMetrics {
+        let pairs = self.pairs.len();
+        let complete = self.pairs.values().filter(|p| p.complete()).count();
+        let bid_filled = self
+            .pairs
+            .values()
+            .filter(|p| p.bid.filled == p.target_quantity)
+            .count();
+        let ask_filled = self
+            .pairs
+            .values()
+            .filter(|p| p.ask.filled == p.target_quantity)
+            .count();
+        PairMetrics {
+            created_pairs: pairs,
+            completed_pairs: complete,
+            completed_pair_ratio: ratio(complete, pairs),
+            bid_leg_fill_ratio: ratio(bid_filled, pairs),
+            ask_leg_fill_ratio: ratio(ask_filled, pairs),
+            realized_pair_pnl: self
+                .pairs
+                .values()
+                .filter_map(OrderPair::realized_pair_pnl)
+                .sum(),
+            completed_pairs_with_unknown_fee: self
+                .pairs
+                .values()
+                .filter(|p| p.complete() && p.realized_pair_pnl().is_none())
+                .count(),
+            // Deliberately per instrument: stock shares must never be summed across symbols.
+        }
+    }
+
+    pub fn reconciliation_complete(&self) -> bool {
+        self.pending_fills.is_empty()
+            && self.orders.values().all(|order| {
+                let applied: Decimal = self
+                    .fills
+                    .values()
+                    .filter(|fill| fill.client_id == Some(order.client_id))
+                    .map(|fill| fill.quantity)
+                    .sum();
+                applied == order.reported_filled
+            })
+    }
+}
+
+fn apply_book_levels(
+    book: &mut std::collections::BTreeMap<Decimal, Decimal>,
+    levels: &[BookLevel],
+) {
+    for level in levels {
+        if level.delete || level.quantity <= Decimal::ZERO {
+            book.remove(&level.price);
+        } else {
+            book.insert(level.price, level.quantity);
+        }
+    }
+}
+
+fn ratio(n: usize, d: usize) -> Option<f64> {
+    (d > 0).then(|| n as f64 / d as f64)
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct PairMetrics {
+    pub created_pairs: usize,
+    pub completed_pairs: usize,
+    pub completed_pair_ratio: Option<f64>,
+    pub bid_leg_fill_ratio: Option<f64>,
+    pub ask_leg_fill_ratio: Option<f64>,
+    pub realized_pair_pnl: Decimal,
+    pub completed_pairs_with_unknown_fee: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn create_pair(engine: &mut Engine) {
+        engine
+            .apply(&AccountEvent::PairCreated {
+                id: 123,
+                instrument: "@110".into(),
+                quantity: Decimal::from(2),
+                timestamp_us: 1,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn normalized_market_events_are_shared_state_transitions() {
+        let mut engine = Engine::default();
+        engine.apply_market(&MarketEvent {
+            instrument: "@110".into(),
+            kind: BookKind::Snapshot,
+            bids: vec![BookLevel {
+                price: Decimal::from(100),
+                quantity: Decimal::from(5),
+                delete: false,
+            }],
+            asks: vec![BookLevel {
+                price: Decimal::from(101),
+                quantity: Decimal::from(6),
+                delete: false,
+            }],
+            sequence_previous: None,
+            sequence: Some(10),
+            timestamp_us: 1,
+        });
+        assert_eq!(engine.books["@110"].best_bid(), Some(Decimal::from(100)));
+        engine.apply_market(&MarketEvent {
+            instrument: "@110".into(),
+            kind: BookKind::Incremental,
+            bids: vec![BookLevel {
+                price: Decimal::from(100),
+                quantity: Decimal::ZERO,
+                delete: true,
+            }],
+            asks: vec![],
+            sequence_previous: Some(10),
+            sequence: Some(11),
+            timestamp_us: 2,
+        });
+        assert_eq!(engine.books["@110"].best_bid(), None);
+        engine.apply_market(&MarketEvent {
+            instrument: "@110".into(),
+            kind: BookKind::Incremental,
+            bids: vec![],
+            asks: vec![],
+            sequence_previous: Some(9),
+            sequence: Some(12),
+            timestamp_us: 3,
+        });
+        assert!(engine.books["@110"].stale);
+    }
+
+    fn order(id: u64, side: Side, price: i64) -> OrderAttempt {
+        OrderAttempt {
+            client_id: id,
+            pair_id: 123,
+            side,
+            quantity: Decimal::from(2),
+            limit_price: Decimal::from(price),
+            exchange_id: None,
+            phase: OrderPhase::Planned,
+            updated_at_us: 1,
+            reported_filled: Decimal::ZERO,
+        }
+    }
+
+    fn fill(id: u64, side: Side, execution: &str, price: i64) -> AccountEvent {
+        AccountEvent::Fill(Fill {
+            instrument: "@110".into(),
+            execution_id: execution.into(),
+            exchange_order_id: format!("ex-{id}"),
+            client_id: Some(id),
+            side,
+            quantity: Decimal::from(2),
+            price: Decimal::from(price),
+            fee_quote: Decimal::ZERO,
+            fee_raw: 0,
+            timestamp_us: id,
+        })
+    }
+
+    #[test]
+    fn realized_pair_pnl_is_zero_until_both_legs_complete() {
+        let mut engine = Engine::default();
+        create_pair(&mut engine);
+        engine
+            .apply(&AccountEvent::OrderPlanned(order(1, Side::Bid, 100)))
+            .unwrap();
+        engine.apply(&fill(1, Side::Bid, "b1", 100)).unwrap();
+        assert_eq!(engine.pairs[&123].realized_pair_pnl(), Some(Decimal::ZERO));
+        assert_eq!(engine.pairs[&123].unmatched_exposure(), Decimal::from(2));
+
+        engine
+            .apply(&AccountEvent::OrderPlanned(order(2, Side::Ask, 101)))
+            .unwrap();
+        engine.apply(&fill(2, Side::Ask, "a1", 101)).unwrap();
+        assert!(engine.pairs[&123].complete());
+        assert_eq!(
+            engine.pairs[&123].realized_pair_pnl(),
+            Some(Decimal::from(2))
+        );
+    }
+
+    #[test]
+    fn duplicate_fill_is_ignored_but_conflicting_replay_fails() {
+        let mut engine = Engine::default();
+        create_pair(&mut engine);
+        engine
+            .apply(&AccountEvent::OrderPlanned(order(1, Side::Bid, 100)))
+            .unwrap();
+        let event = fill(1, Side::Bid, "same", 100);
+        engine.apply(&event).unwrap();
+        engine.apply(&event).unwrap();
+        assert_eq!(engine.pairs[&123].bid.filled, Decimal::from(2));
+        assert_eq!(engine.fills.len(), 1);
+        assert!(engine.apply(&fill(1, Side::Bid, "same", 99)).is_err());
+    }
+
+    #[test]
+    fn pair_pnl_is_not_reported_net_when_fee_ticks_are_unconverted() {
+        let mut engine = Engine::default();
+        create_pair(&mut engine);
+        engine
+            .apply(&AccountEvent::OrderPlanned(order(1, Side::Bid, 100)))
+            .unwrap();
+        let mut bid = match fill(1, Side::Bid, "b-fee", 100) {
+            AccountEvent::Fill(fill) => fill,
+            _ => unreachable!(),
+        };
+        bid.fee_raw = 12;
+        engine.apply(&AccountEvent::Fill(bid)).unwrap();
+        engine
+            .apply(&AccountEvent::OrderPlanned(order(2, Side::Ask, 101)))
+            .unwrap();
+        engine
+            .apply(&fill(2, Side::Ask, "a-zero-fee", 101))
+            .unwrap();
+        assert_eq!(engine.pairs[&123].realized_pair_pnl(), None);
+        assert_eq!(engine.metrics().completed_pairs_with_unknown_fee, 1);
+    }
+
+    #[test]
+    fn fill_arriving_before_order_update_is_held_and_then_applied() {
+        let mut engine = Engine::default();
+        create_pair(&mut engine);
+        engine.apply(&fill(7, Side::Bid, "early", 100)).unwrap();
+        assert_eq!(engine.pending_fills.len(), 1);
+        let planned = order(7, Side::Bid, 100);
+        engine.apply(&AccountEvent::OrderPlanned(planned)).unwrap();
+        engine
+            .apply(&AccountEvent::OrderUpdated {
+                client_id: 7,
+                exchange_id: "ex-7".into(),
+                phase: OrderPhase::Live,
+                cumulative_filled: Decimal::from(2),
+                timestamp_us: 2,
+            })
+            .unwrap();
+        assert_eq!(engine.pairs[&123].bid.filled, Decimal::from(2));
+        assert!(engine.pending_fills.is_empty());
+    }
+}

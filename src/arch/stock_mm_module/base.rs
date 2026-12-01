@@ -1,0 +1,145 @@
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::Path,
+};
+
+use extrema_infra::prelude::*;
+use perp_dex::prelude::*;
+use serde::{Deserialize, Serialize};
+
+use super::{persistence::Journal, state::Engine};
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Config {
+    pub instruments: Vec<String>,
+    pub private_streams: bool,
+    pub live_order_submission: bool,
+    pub journal_path: String,
+    pub health_interval_sec: u64,
+    pub reconcile_interval_sec: u64,
+    pub run_seconds: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            instruments: vec!["@110".into()],
+            private_streams: false,
+            live_order_submission: false,
+            journal_path: "data/account.jsonl".into(),
+            health_interval_sec: 5,
+            reconcile_interval_sec: 30,
+            run_seconds: 0,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct StockMm {
+    pub config: Config,
+    pub engine: Engine,
+    pub journal: Journal,
+    pub command_registry: std::sync::Arc<CommandRegistry>,
+    pub cli: LighterCli,
+    pub stale: bool,
+    pub keepalive: HashMap<u64, WsKeepalive>,
+    pub metadata_ready: bool,
+    pub private_ready: bool,
+    pub zero_fee_ready: bool,
+    pub observed_positions: BTreeMap<String, rust_decimal::Decimal>,
+}
+
+impl StockMm {
+    pub fn new(config: Config) -> Result<Self, String> {
+        let mut journal = Journal::open(&config.journal_path).map_err(|e| e.to_string())?;
+        let engine = journal.replay()?;
+        Ok(Self {
+            config,
+            engine,
+            journal,
+            command_registry: std::sync::Arc::new(CommandRegistry::default()),
+            cli: LighterCli::default(),
+            stale: true,
+            keepalive: [10, 11, 12, 13]
+                .into_iter()
+                .map(|id| (id, lighter_keepalive()))
+                .collect(),
+            metadata_ready: false,
+            private_ready: false,
+            zero_fee_ready: false,
+            observed_positions: BTreeMap::new(),
+        })
+    }
+
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let cfg: Config = toml::from_str(&text).map_err(|e| e.to_string())?;
+        Self::new(cfg)
+    }
+
+    pub fn record(&mut self, event: super::state::AccountEvent) -> Result<(), String> {
+        let mut candidate = self.engine.clone();
+        candidate.apply(&event)?;
+        self.journal.append(&event)?;
+        self.engine = candidate;
+        Ok(())
+    }
+
+    /// Persist a new logical pair and return its stable ID.
+    pub fn create_pair(
+        &mut self,
+        instrument: &str,
+        quantity: rust_decimal::Decimal,
+        timestamp_us: u64,
+    ) -> Result<u64, String> {
+        if !self
+            .config
+            .instruments
+            .iter()
+            .any(|configured| configured == instrument)
+        {
+            return Err("instrument is not configured".into());
+        }
+        if !self.strategy_ready() {
+            return Err("market/account state is not reconciled".into());
+        }
+        let id = self.engine.next_pair_id();
+        self.record(super::state::AccountEvent::PairCreated {
+            id,
+            instrument: instrument.to_owned(),
+            quantity,
+            timestamp_us,
+        })?;
+        Ok(id)
+    }
+
+    /// Journal the order intent first; the caller may submit it only afterward.
+    pub fn plan_order(
+        &mut self,
+        pair_id: u64,
+        side: super::state::Side,
+        quantity: rust_decimal::Decimal,
+        price: rust_decimal::Decimal,
+        timestamp_us: u64,
+    ) -> Result<u64, String> {
+        if !self.strategy_ready() {
+            return Err("market/account state is not reconciled".into());
+        }
+        let client_id = self.engine.next_client_order_id();
+        self.record(super::state::AccountEvent::OrderPlanned(
+            super::state::OrderAttempt {
+                client_id,
+                pair_id,
+                side,
+                quantity,
+                limit_price: price,
+                exchange_id: None,
+                phase: super::state::OrderPhase::Planned,
+                updated_at_us: timestamp_us,
+                reported_filled: rust_decimal::Decimal::ZERO,
+            },
+        ))?;
+        Ok(client_id)
+    }
+}

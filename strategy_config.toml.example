@@ -1,0 +1,9 @@
+# Market IDs are resolved and validated against live metadata at startup.
+instruments = ["@110"]
+private_streams = false
+live_order_submission = false
+journal_path = "data/account.jsonl"
+health_interval_sec = 5
+reconcile_interval_sec = 30
+# Set to zero to run until Ctrl+C.
+run_seconds = 30
