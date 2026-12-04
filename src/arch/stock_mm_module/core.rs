@@ -649,11 +649,32 @@ impl StockMm {
             match self.cli.get_fills(Some(inst), Some(100)).await {
                 Ok(fills) => {
                     for fill in fills {
-                        if fill
+                        let Some(client_id) = fill
                             .cli_order_id
                             .as_deref()
                             .and_then(|v| v.parse::<u64>().ok())
-                            .is_none_or(|id| !self.engine.orders.contains_key(&id))
+                        else {
+                            continue;
+                        };
+                        let Some(order) = self.engine.orders.get(&client_id) else {
+                            continue;
+                        };
+                        // Lighter's recent-fill endpoint can include older
+                        // executions after a journal reset. Client IDs are
+                        // local and may be reused, so reject fills that predate
+                        // the current order's first exchange update.
+                        if fill.timestamp < order.updated_at_us {
+                            continue;
+                        }
+                        // WS order/fill events are authoritative. A REST
+                        // replay with a different exchange order identity is
+                        // stale or from a reused local client ID; ignore it
+                        // instead of putting the strategy into fail-closed
+                        // reconciliation.
+                        if order
+                            .exchange_id
+                            .as_deref()
+                            .is_some_and(|known| known != fill.order_id)
                         {
                             continue;
                         }

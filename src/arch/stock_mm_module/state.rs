@@ -6,6 +6,13 @@ use serde::{Deserialize, Serialize};
 pub type PairId = u64;
 pub type ClientOrderId = u64;
 
+/// Lighter can serialize a size such as `0.000370` as a longer decimal
+/// approximation. Keep accounting comparisons tolerant to that wire-format
+/// difference while still rejecting meaningful overfills.
+pub fn quantity_matches(left: Decimal, right: Decimal) -> bool {
+    (left - right).abs() <= Decimal::new(1, 12)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Side {
     Bid,
@@ -83,7 +90,8 @@ impl OrderPair {
     }
 
     pub fn complete(&self) -> bool {
-        self.bid.filled == self.target_quantity && self.ask.filled == self.target_quantity
+        quantity_matches(self.bid.filled, self.target_quantity)
+            && quantity_matches(self.ask.filled, self.target_quantity)
     }
 
     pub fn realized_pair_pnl(&self) -> Option<Decimal> {
@@ -97,7 +105,12 @@ impl OrderPair {
     }
 
     pub fn unmatched_exposure(&self) -> Decimal {
-        self.bid.filled - self.ask.filled
+        let exposure = self.bid.filled - self.ask.filled;
+        if exposure.abs() <= Decimal::new(1, 12) {
+            Decimal::ZERO
+        } else {
+            exposure
+        }
     }
 }
 

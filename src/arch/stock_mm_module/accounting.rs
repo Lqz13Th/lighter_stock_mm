@@ -105,7 +105,10 @@ impl Engine {
                     .iter()
                     .map(|id| self.orders[id].reported_filled)
                     .sum();
-                if reported != leg.filled || leg.filled + order.quantity > target {
+                if !quantity_matches(reported, leg.filled)
+                    || (leg.filled + order.quantity > target
+                        && !quantity_matches(leg.filled + order.quantity, target))
+                {
                     return Err("fill recovery incomplete or leg would overfill".into());
                 }
                 pair.leg_mut(order.side).attempts.push(order.client_id);
@@ -122,7 +125,10 @@ impl Engine {
                     .orders
                     .get_mut(client_id)
                     .ok_or("unknown client order ID")?;
-                if *cumulative_filled < Decimal::ZERO || *cumulative_filled > order.quantity {
+                if *cumulative_filled < Decimal::ZERO
+                    || (*cumulative_filled > order.quantity
+                        && !quantity_matches(*cumulative_filled, order.quantity))
+                {
                     return Err("invalid cumulative fill".into());
                 }
                 if *timestamp_us >= order.updated_at_us {
@@ -192,7 +198,9 @@ impl Engine {
         }
         let target = pair.target_quantity;
         let leg = pair.leg_mut(fill.side);
-        if leg.filled + fill.quantity > target {
+        if leg.filled + fill.quantity > target
+            && !quantity_matches(leg.filled + fill.quantity, target)
+        {
             return Err("pair leg overfill".into());
         }
         leg.filled += fill.quantity;
@@ -214,12 +222,12 @@ impl Engine {
         let bid_filled = self
             .pairs
             .values()
-            .filter(|p| p.bid.filled == p.target_quantity)
+            .filter(|p| quantity_matches(p.bid.filled, p.target_quantity))
             .count();
         let ask_filled = self
             .pairs
             .values()
-            .filter(|p| p.ask.filled == p.target_quantity)
+            .filter(|p| quantity_matches(p.ask.filled, p.target_quantity))
             .count();
         PairMetrics {
             created_pairs: pairs,
@@ -250,7 +258,7 @@ impl Engine {
                     .filter(|fill| fill.client_id == Some(order.client_id))
                     .map(|fill| fill.quantity)
                     .sum();
-                applied == order.reported_filled
+                quantity_matches(applied, order.reported_filled)
             })
     }
 }
@@ -395,6 +403,56 @@ mod tests {
             engine.pairs[&123].realized_pair_pnl(),
             Some(Decimal::from(2))
         );
+    }
+
+    #[test]
+    fn exchange_decimal_serialization_completes_pair() {
+        let mut engine = Engine::default();
+        let target = Decimal::from_str_exact("0.000370").unwrap();
+        let exchange_fill = Decimal::from_str_exact("0.0003699999999999999946917462").unwrap();
+        engine
+            .apply(&AccountEvent::PairCreated {
+                id: 123,
+                instrument: "@110".into(),
+                quantity: target,
+                spread_bps: 2,
+                timestamp_us: 1,
+            })
+            .unwrap();
+        for (client_id, side, price) in [
+            (1, Side::Bid, Decimal::from(100)),
+            (2, Side::Ask, Decimal::from(101)),
+        ] {
+            engine
+                .apply(&AccountEvent::OrderPlanned(OrderAttempt {
+                    client_id,
+                    pair_id: 123,
+                    side,
+                    quantity: target,
+                    limit_price: price,
+                    exchange_id: None,
+                    phase: OrderPhase::Planned,
+                    updated_at_us: 2,
+                    reported_filled: Decimal::ZERO,
+                }))
+                .unwrap();
+            engine
+                .apply(&AccountEvent::Fill(Fill {
+                    instrument: "@110".into(),
+                    execution_id: format!("fill-{client_id}"),
+                    exchange_order_id: format!("ex-{client_id}"),
+                    client_id: Some(client_id),
+                    side,
+                    quantity: exchange_fill,
+                    price,
+                    fee_quote: Decimal::ZERO,
+                    fee_raw: 0,
+                    timestamp_us: 3,
+                }))
+                .unwrap();
+        }
+        assert!(engine.pairs[&123].complete());
+        assert_eq!(engine.metrics().completed_pairs, 1);
     }
 
     #[test]

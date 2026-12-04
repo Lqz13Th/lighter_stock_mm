@@ -100,6 +100,11 @@ impl StockMm {
     pub fn record(&mut self, event: super::state::AccountEvent) -> Result<(), String> {
         let mut candidate = self.engine.clone();
         candidate.apply(&event)?;
+        // WS snapshots and REST reconciliation intentionally repeat events.
+        // Do not grow the journal when the normalized state did not change.
+        if candidate == self.engine {
+            return Ok(());
+        }
         self.journal.append(&event)?;
         self.engine = candidate;
         Ok(())
@@ -180,5 +185,32 @@ impl StockMm {
                 },
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arch::stock_mm_module::state::AccountEvent;
+    use rust_decimal::Decimal;
+
+    #[test]
+    fn duplicate_account_events_are_not_replayed_to_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("account.jsonl");
+        let mut mm = StockMm::new(Config {
+            journal_path: path.to_string_lossy().into_owned(),
+            ..Config::default()
+        })
+        .unwrap();
+        let event = AccountEvent::BaselinePosition {
+            instrument: "@181".into(),
+            size: Decimal::ZERO,
+            timestamp_us: 1,
+        };
+        mm.record(event.clone()).unwrap();
+        mm.record(event).unwrap();
+        let lines = std::fs::read_to_string(path).unwrap();
+        assert_eq!(lines.lines().count(), 1);
     }
 }
