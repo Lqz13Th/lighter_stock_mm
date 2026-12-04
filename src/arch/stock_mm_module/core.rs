@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, sync::Arc};
+use std::sync::Arc;
 
 use extrema_infra::{
     arch::market_assets::api_general::{CancelOrderParams, OrderParams, get_micros_timestamp},
@@ -314,16 +314,14 @@ impl StockMm {
     fn quote_prices(
         best_bid: Decimal,
         best_ask: Decimal,
-        spread_bps: u32,
+        spread_ticks: u32,
         price_decimals: u32,
     ) -> Option<(Decimal, Decimal)> {
         if best_bid <= Decimal::ZERO || best_ask <= best_bid {
             return None;
         }
-        let mid = (best_bid + best_ask) / Decimal::from(2);
-        let half_spread = Decimal::from(spread_bps) / Decimal::from(20_000);
-        let bid = Self::round_down(mid * (Decimal::ONE - half_spread), price_decimals);
-        let ask = Self::round_up(mid * (Decimal::ONE + half_spread), price_decimals);
+        let bid = Self::round_down(best_bid, price_decimals);
+        let ask = bid + Self::decimal_unit(price_decimals) * Decimal::from(spread_ticks);
         (bid > Decimal::ZERO && ask > bid).then_some((bid, ask))
     }
 
@@ -352,12 +350,16 @@ impl StockMm {
         if !self.config.live_order_submission
             || !self.config.private_streams
             || !self.strategy_ready()
+            || self.round_closing
+            || self
+                .round_pause_until_us
+                .is_some_and(|until| get_micros_timestamp() < until)
         {
             return;
         }
         let now = get_micros_timestamp();
         let instruments = self.config.instruments.clone();
-        let spreads = self.config.quote_spreads_bps.clone();
+        let spreads = self.config.quote_spreads_ticks.clone();
         for instrument in instruments {
             let Some(book) = self.engine.books.get(&instrument) else {
                 continue;
@@ -379,16 +381,16 @@ impl StockMm {
             let Some(quantity) = self.quote_quantity(&instrument, mid, scale.size_decimals) else {
                 continue;
             };
-            for spread_bps in spreads.iter().copied() {
-                if self.layers.contains_key(&spread_bps) {
+            for spread_ticks in spreads.iter().copied() {
+                if self.layers.contains_key(&spread_ticks) {
                     continue;
                 }
                 let Some((bid, ask)) =
-                    Self::quote_prices(best_bid, best_ask, spread_bps, scale.price_decimals)
+                    Self::quote_prices(best_bid, best_ask, spread_ticks, scale.price_decimals)
                 else {
                     continue;
                 };
-                let Ok(pair_id) = self.create_pair(&instrument, quantity, spread_bps, now) else {
+                let Ok(pair_id) = self.create_pair(&instrument, quantity, spread_ticks, now) else {
                     continue;
                 };
                 let Ok(bid_client_id) = self.plan_order(pair_id, Side::Bid, quantity, bid, now)
@@ -424,15 +426,16 @@ impl StockMm {
                 match self.cli.place_orders(params).await {
                     Ok(_) => {
                         self.layers.insert(
-                            spread_bps,
+                            spread_ticks,
                             QuoteLayerState {
                                 pair_id,
-                                spread_bps,
+                                spread_bps: spread_ticks,
                                 expires_at_us: now.saturating_add(Self::PAIR_TIMEOUT_US),
                                 closing: false,
+                                cancel_submitted: false,
                             },
                         );
-                        info!(pair_id, spread_bps, bid = %bid, ask = %ask, quantity = %quantity, "three-layer pair quoted");
+                        info!(pair_id, spread_ticks, bid = %bid, ask = %ask, quantity = %quantity, "three-layer pair quoted");
                     }
                     Err(error) => {
                         for client_id in [bid_client_id, ask_client_id] {
@@ -444,7 +447,10 @@ impl StockMm {
                                 timestamp_us: now,
                             });
                         }
-                        warn!(?error, pair_id, spread_bps, "pair quote submission failed")
+                        warn!(
+                            ?error,
+                            pair_id, spread_ticks, "pair quote submission failed"
+                        )
                     }
                 }
             }
@@ -452,22 +458,20 @@ impl StockMm {
     }
 
     async fn finish_completed_layers(&mut self) {
-        let completed = self
-            .layers
-            .iter()
-            .filter_map(|(spread, layer)| {
-                (self.engine.pairs.get(&layer.pair_id).is_some_and(|pair| {
-                    pair.complete() || (layer.closing && pair.unmatched_exposure() == Decimal::ZERO)
-                }) && self.active_attempts(layer.pair_id).is_empty())
-                .then_some(*spread)
-            })
-            .collect::<Vec<_>>();
-        for spread in completed {
-            self.layers.remove(&spread);
-            info!(
-                spread_bps = spread,
-                "pair completed; layer is ready to re-quote"
-            );
+        if self.round_closing || self.layers.is_empty() {
+            return;
+        }
+        let configured = self.config.quote_spreads_ticks.len();
+        let complete_round = configured > 0
+            && self.layers.len() == configured
+            && self.layers.values().all(|layer| {
+                self.engine.pairs.get(&layer.pair_id).is_some_and(|pair| {
+                    pair.complete() && self.active_attempts(layer.pair_id).is_empty()
+                })
+            });
+        if complete_round {
+            self.layers.clear();
+            info!(spreads = ?self.config.quote_spreads_ticks, "all pairs completed; starting a new round");
         }
     }
 
@@ -476,41 +480,76 @@ impl StockMm {
             return;
         }
         let now = get_micros_timestamp();
-        let expired = self
-            .layers
-            .values_mut()
-            .filter(|layer| !layer.closing && now >= layer.expires_at_us)
-            .map(|layer| {
-                layer.closing = true;
-                layer.pair_id
-            })
-            .collect::<BTreeSet<_>>();
-        for pair_id in expired {
-            let attempts = self.active_attempts(pair_id);
-            let cancels = attempts
-                .iter()
-                .map(|order| CancelOrderParams {
-                    inst: self.engine.pairs[&pair_id].instrument.clone(),
-                    order_id: order.exchange_id.clone(),
-                    cli_order_id: Some(order.client_id.to_string()),
-                })
-                .collect::<Vec<_>>();
-            if !cancels.is_empty() {
-                if let Err(error) = self.cli.cancel_orders(cancels).await {
-                    warn!(?error, pair_id, "expired pair cancellation failed");
-                    continue;
-                }
+        if let Some(until) = self.round_pause_until_us {
+            if now < until {
+                return;
             }
-            self.try_submit_close(pair_id).await;
+            self.round_pause_until_us = None;
+            info!("one-minute timeout pause complete; starting a new round");
         }
-        let closing = self
+
+        if !self.round_closing {
+            let timed_out = self.layers.values().any(|layer| now >= layer.expires_at_us);
+            if !timed_out {
+                return;
+            }
+            self.round_closing = true;
+            for layer in self.layers.values_mut() {
+                layer.closing = true;
+                layer.cancel_submitted = false;
+            }
+            warn!("round timed out; canceling orders and closing exposure");
+        }
+
+        let cancel_pair_ids = self
             .layers
             .values()
-            .filter(|layer| layer.closing)
+            .filter(|layer| !layer.cancel_submitted)
             .map(|layer| layer.pair_id)
             .collect::<Vec<_>>();
-        for pair_id in closing {
+        let mut cancels = Vec::new();
+        for pair_id in cancel_pair_ids {
+            let pair = self.engine.pairs.get(&pair_id).cloned();
+            let Some(pair) = pair else { continue };
+            cancels.extend(self.active_attempts(pair_id).into_iter().map(|order| {
+                CancelOrderParams {
+                    inst: pair.instrument.clone(),
+                    order_id: order.exchange_id,
+                    cli_order_id: Some(order.client_id.to_string()),
+                }
+            }));
+        }
+        if !cancels.is_empty() {
+            if let Err(error) = self.cli.cancel_orders(cancels).await {
+                warn!(?error, "timeout round cancellation failed");
+                return;
+            }
+        }
+        for layer in self.layers.values_mut() {
+            layer.cancel_submitted = true;
+        }
+
+        let pair_ids = self
+            .layers
+            .values()
+            .map(|layer| layer.pair_id)
+            .collect::<Vec<_>>();
+        for pair_id in pair_ids.iter().copied() {
             self.try_submit_close(pair_id).await;
+        }
+        let flat = pair_ids.iter().all(|pair_id| {
+            self.active_attempts(*pair_id).is_empty()
+                && self
+                    .engine
+                    .pairs
+                    .get(pair_id)
+                    .is_some_and(|pair| pair.unmatched_exposure() == Decimal::ZERO)
+        });
+        if flat {
+            self.layers.clear();
+            self.round_closing = false;
+            self.round_pause_until_us = Some(now.saturating_add(60 * 1_000_000));
+            info!("timeout round is flat; pausing before re-quote");
         }
     }
 
@@ -535,9 +574,21 @@ impl StockMm {
         };
         let Some(price) = price else { return };
         let now = get_micros_timestamp();
-        let Ok(client_id) = self.plan_order(pair_id, side, quantity, price, now) else {
+        let client_id = self.engine.next_client_order_id();
+        if let Err(error) = self.record(AccountEvent::OrderPlanned(OrderAttempt {
+            client_id,
+            pair_id,
+            side,
+            quantity,
+            limit_price: price,
+            exchange_id: None,
+            phase: OrderPhase::Planned,
+            updated_at_us: now,
+            reported_filled: Decimal::ZERO,
+        })) {
+            warn!(?error, pair_id, "timeout close order journaling failed");
             return;
-        };
+        }
         let params = OrderParams {
             inst: pair.instrument,
             side: if side == Side::Bid {
@@ -546,10 +597,10 @@ impl StockMm {
                 OrderSide::SELL
             },
             size: quantity.to_string(),
-            order_type: OrderType::Ioc,
-            price: Some(price.to_string()),
+            order_type: OrderType::Market,
+            price: None,
             reduce_only: Some(true),
-            time_in_force: Some(TimeInForce::IOC),
+            time_in_force: None,
             client_order_id: Some(client_id.to_string()),
             ..Default::default()
         };
@@ -796,4 +847,28 @@ impl StockMm {
 
 fn decimal(value: f64) -> rust_decimal::Decimal {
     rust_decimal::Decimal::from_f64_retain(value).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StockMm;
+    use rust_decimal::Decimal;
+
+    #[test]
+    fn tick_spreads_anchor_to_best_bid() {
+        let best_bid = Decimal::from(27_123);
+        let best_ask = Decimal::from(27_129);
+        assert_eq!(
+            StockMm::quote_prices(best_bid, best_ask, 2, 0),
+            Some((Decimal::from(27_123), Decimal::from(27_125)))
+        );
+        assert_eq!(
+            StockMm::quote_prices(best_bid, best_ask, 6, 0),
+            Some((Decimal::from(27_123), Decimal::from(27_129)))
+        );
+        assert_eq!(
+            StockMm::quote_prices(best_bid, best_ask, 10, 0),
+            Some((Decimal::from(27_123), Decimal::from(27_133)))
+        );
+    }
 }

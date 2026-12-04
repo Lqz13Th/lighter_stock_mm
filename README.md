@@ -24,9 +24,11 @@ existing safety flag.
 - When private streams are enabled, account limits must confirm zero maker and
   taker fee ticks before readiness is granted.
 - With `live_order_submission = true`, the controller maintains one pair at
-  each configured spread (2/5/9 bps by default), expires pairs after 15
-  minutes, and uses reduce-only IOC orders to close unmatched exposure before
-  re-quoting.
+  each configured tick spread (2/6/10 ticks by default). A round starts again
+  only after all three pairs complete. If any layer reaches the 15-minute
+  timeout, all resting orders are canceled, unmatched exposure is closed with
+  reduce-only market orders, and the controller waits one minute before
+  starting the next round.
 
 ## Run
 
