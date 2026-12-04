@@ -666,6 +666,18 @@ impl StockMm {
                         if fill.timestamp < order.updated_at_us {
                             continue;
                         }
+                        // WS order/fill events are authoritative. A REST
+                        // replay with a different exchange order identity is
+                        // stale or from a reused local client ID; ignore it
+                        // instead of putting the strategy into fail-closed
+                        // reconciliation.
+                        if order
+                            .exchange_id
+                            .as_deref()
+                            .is_some_and(|known| known != fill.order_id)
+                        {
+                            continue;
+                        }
                         let side = if fill.side == OrderSide::BUY {
                             Side::Bid
                         } else {

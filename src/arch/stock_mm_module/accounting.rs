@@ -125,7 +125,10 @@ impl Engine {
                     .orders
                     .get_mut(client_id)
                     .ok_or("unknown client order ID")?;
-                if *cumulative_filled < Decimal::ZERO || *cumulative_filled > order.quantity {
+                if *cumulative_filled < Decimal::ZERO
+                    || (*cumulative_filled > order.quantity
+                        && !quantity_matches(*cumulative_filled, order.quantity))
+                {
                     return Err("invalid cumulative fill".into());
                 }
                 if *timestamp_us >= order.updated_at_us {
