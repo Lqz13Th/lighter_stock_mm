@@ -328,12 +328,12 @@ impl StockMm {
     fn quote_quantity(
         &self,
         instrument: &str,
-        mid: Decimal,
+        price: Decimal,
         size_decimals: u32,
     ) -> Option<Decimal> {
         let info = self.instrument_info.get(instrument)?;
         let min_size = Decimal::try_from(info.min_lmt_size).ok()?;
-        let from_notional = Self::MIN_QUOTE_NOTIONAL / mid;
+        let from_notional = Self::MIN_QUOTE_NOTIONAL / price;
         Some(Self::round_up(from_notional.max(min_size), size_decimals))
     }
 
@@ -347,17 +347,16 @@ impl StockMm {
     }
 
     async fn quote_missing_layers(&mut self) {
+        let now = get_micros_timestamp();
         if !self.config.live_order_submission
             || !self.config.private_streams
             || !self.strategy_ready()
             || self.round_closing
-            || self
-                .round_pause_until_us
-                .is_some_and(|until| get_micros_timestamp() < until)
+            || self.round_pause_until_us.is_some_and(|until| now < until)
+            || self.quote_retry_after_us.is_some_and(|until| now < until)
         {
             return;
         }
-        let now = get_micros_timestamp();
         let instruments = self.config.instruments.clone();
         let spreads = self.config.quote_spreads_ticks.clone();
         for instrument in instruments {
@@ -377,8 +376,8 @@ impl StockMm {
             if !self.instrument_info.contains_key(&instrument) {
                 continue;
             }
-            let mid = (best_bid + best_ask) / Decimal::from(2);
-            let Some(quantity) = self.quote_quantity(&instrument, mid, scale.size_decimals) else {
+            let Some(quantity) = self.quote_quantity(&instrument, best_bid, scale.size_decimals)
+            else {
                 continue;
             };
             for spread_ticks in spreads.iter().copied() {
@@ -450,7 +449,9 @@ impl StockMm {
                         warn!(
                             ?error,
                             pair_id, spread_ticks, "pair quote submission failed"
-                        )
+                        );
+                        self.quote_retry_after_us = Some(now.saturating_add(60 * 1_000_000));
+                        return;
                     }
                 }
             }

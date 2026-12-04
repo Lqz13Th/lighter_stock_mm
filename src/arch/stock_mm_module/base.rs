@@ -55,6 +55,7 @@ pub struct StockMm {
     pub layers: BTreeMap<u32, QuoteLayerState>,
     pub round_closing: bool,
     pub round_pause_until_us: Option<u64>,
+    pub quote_retry_after_us: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -93,6 +94,7 @@ impl StockMm {
             layers: BTreeMap::new(),
             round_closing: false,
             round_pause_until_us: None,
+            quote_retry_after_us: None,
         })
     }
 
