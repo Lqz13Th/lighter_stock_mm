@@ -1,6 +1,6 @@
 # Market IDs are resolved and validated against live metadata at startup.
 instruments = ["@110"]
-quote_spreads_bps = [2, 5, 9]
+quote_spreads_ticks = [2, 6, 10]
 private_streams = false
 live_order_submission = false
 journal_path = "data/account.jsonl"

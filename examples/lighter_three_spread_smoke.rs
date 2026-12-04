@@ -203,7 +203,7 @@ async fn run_ws_smoke(instrument: &str, private_streams: bool) -> InfraResult<()
     ));
     let strategy = StockMm::new(Config {
         instruments: vec![instrument.to_owned()],
-        quote_spreads_bps: vec![2, 5, 9],
+        quote_spreads_ticks: vec![2, 6, 10],
         private_streams,
         live_order_submission: false,
         journal_path: journal_path.to_string_lossy().into_owned(),

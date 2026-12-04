@@ -13,8 +13,8 @@ use super::{persistence::Journal, state::Engine};
 #[serde(default)]
 pub struct Config {
     pub instruments: Vec<String>,
-    #[serde(default = "default_quote_spreads_bps")]
-    pub quote_spreads_bps: Vec<u32>,
+    #[serde(default = "default_quote_spreads_ticks", alias = "quote_spreads_bps")]
+    pub quote_spreads_ticks: Vec<u32>,
     pub private_streams: bool,
     pub live_order_submission: bool,
     pub journal_path: String,
@@ -27,7 +27,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             instruments: vec!["@110".into()],
-            quote_spreads_bps: vec![2, 5, 9],
+            quote_spreads_ticks: vec![2, 6, 10],
             private_streams: false,
             live_order_submission: false,
             journal_path: "data/account.jsonl".into(),
@@ -53,6 +53,9 @@ pub struct StockMm {
     pub observed_positions: BTreeMap<String, rust_decimal::Decimal>,
     pub instrument_info: BTreeMap<String, InstrumentInfo>,
     pub layers: BTreeMap<u32, QuoteLayerState>,
+    pub round_closing: bool,
+    pub round_pause_until_us: Option<u64>,
+    pub quote_retry_after_us: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -61,10 +64,11 @@ pub struct QuoteLayerState {
     pub spread_bps: u32,
     pub expires_at_us: u64,
     pub closing: bool,
+    pub cancel_submitted: bool,
 }
 
-fn default_quote_spreads_bps() -> Vec<u32> {
-    vec![2, 5, 9]
+fn default_quote_spreads_ticks() -> Vec<u32> {
+    vec![2, 6, 10]
 }
 
 impl StockMm {
@@ -88,6 +92,9 @@ impl StockMm {
             observed_positions: BTreeMap::new(),
             instrument_info: BTreeMap::new(),
             layers: BTreeMap::new(),
+            round_closing: false,
+            round_pause_until_us: None,
+            quote_retry_after_us: None,
         })
     }
 
@@ -182,6 +189,7 @@ impl StockMm {
                     spread_bps: pair.spread_bps,
                     expires_at_us: pair.created_at_us.saturating_add(timeout_us),
                     closing: false,
+                    cancel_submitted: false,
                 },
             );
         }
