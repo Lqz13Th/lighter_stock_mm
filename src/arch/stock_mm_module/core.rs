@@ -209,9 +209,10 @@ impl EventHandler for StockMm {
     }
 
     async fn on_acc_pos(&mut self, msg: InfraMsg<Vec<WsAccPosition>>) {
-        // Lighter sends the complete position snapshot, including flat
-        // markets. Replace the cache so an empty snapshot clears stale state.
-        self.observed_positions.clear();
+        // Position frames can be empty/partial while Lighter is publishing a
+        // snapshot. Keep the last REST-reconciled values until a concrete
+        // position update arrives; scheduler 21 performs the authoritative
+        // full REST reconciliation and clears flat positions.
         for position in msg.data.iter() {
             self.observed_positions
                 .insert(position.inst.clone(), decimal(position.size));
