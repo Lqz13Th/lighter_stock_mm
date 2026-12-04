@@ -599,7 +599,10 @@ impl StockMm {
             },
             size: quantity.to_string(),
             order_type: OrderType::Market,
-            price: None,
+            // Lighter requires a worst-price field even for IOC market orders.
+            // Use the currently executable BBO selected above: best bid when
+            // selling a long exposure, best ask when buying back a short.
+            price: Some(price.to_string()),
             reduce_only: Some(true),
             time_in_force: None,
             client_order_id: Some(client_id.to_string()),
