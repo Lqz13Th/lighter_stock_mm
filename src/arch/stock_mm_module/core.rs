@@ -1,13 +1,16 @@
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
-use extrema_infra::prelude::*;
+use extrema_infra::{
+    arch::market_assets::api_general::{CancelOrderParams, OrderParams, get_micros_timestamp},
+    prelude::*,
+};
 use perp_dex::prelude::*;
 use rust_decimal::Decimal;
 use tracing::{info, warn};
 
 use super::{
-    base::StockMm,
-    state::{AccountEvent, BookKind, BookLevel, Fill, MarketEvent, OrderPhase, Side},
+    base::{QuoteLayerState, StockMm},
+    state::{AccountEvent, BookKind, BookLevel, Fill, MarketEvent, OrderAttempt, OrderPhase, Side},
 };
 
 impl Strategy for StockMm {
@@ -19,10 +22,21 @@ impl Strategy for StockMm {
                 .await
             {
                 Ok(instruments) => {
+                    self.instrument_info = instruments
+                        .iter()
+                        .filter(|i| {
+                            self.config
+                                .instruments
+                                .iter()
+                                .any(|wanted| wanted == &i.inst)
+                        })
+                        .cloned()
+                        .map(|i| (i.inst.clone(), i))
+                        .collect();
                     self.metadata_ready = self.config.instruments.iter().all(|wanted| {
-                        instruments
-                            .iter()
-                            .any(|i| &i.inst == wanted && i.state == InstrumentStatus::Live)
+                        self.instrument_info
+                            .get(wanted)
+                            .is_some_and(|i| i.state == InstrumentStatus::Live)
                     })
                 }
                 Err(error) => warn!(?error, "market metadata validation failed"),
@@ -34,6 +48,7 @@ impl Strategy for StockMm {
             if self.cli.auth.is_some() {
                 self.check_zero_fee_tier().await;
                 self.reconcile_private_state().await;
+                self.rebuild_quote_layers(Self::PAIR_TIMEOUT_US, get_micros_timestamp());
             } else {
                 warn!("private API authentication unavailable; account is not execution-ready");
             }
@@ -159,6 +174,7 @@ impl EventHandler for StockMm {
                 .iter()
                 .any(|inst| !self.engine.books.contains_key(inst));
         self.keepalive_frame(10).await;
+        self.quote_missing_layers().await;
     }
 
     async fn on_acc_order(&mut self, msg: InfraMsg<Vec<WsAccOrder>>) {
@@ -189,6 +205,7 @@ impl EventHandler for StockMm {
             }
         }
         self.keepalive_frame(11).await;
+        self.finish_completed_layers().await;
     }
 
     async fn on_acc_pos(&mut self, msg: InfraMsg<Vec<WsAccPosition>>) {
@@ -242,6 +259,7 @@ impl EventHandler for StockMm {
             }
         }
         self.keepalive_frame(msg.task_id).await;
+        self.finish_completed_layers().await;
     }
 
     async fn on_schedule(&mut self, msg: InfraMsg<AltScheduleEvent>) {
@@ -252,7 +270,17 @@ impl EventHandler for StockMm {
                     self.keepalive_frame(id).await;
                 }
             }
-            21 if self.config.private_streams => self.reconcile_private_state().await,
+            21 if self.config.private_streams => {
+                self.reconcile_private_state().await;
+                self.manage_quote_timeouts().await;
+                self.finish_completed_layers().await;
+                self.quote_missing_layers().await;
+            }
+            21 => {
+                self.manage_quote_timeouts().await;
+                self.finish_completed_layers().await;
+                self.quote_missing_layers().await;
+            }
             _ => {}
         }
     }
@@ -266,6 +294,275 @@ impl EventHandler for StockMm {
 }
 
 impl StockMm {
+    const PAIR_TIMEOUT_US: u64 = 15 * 60 * 1_000_000;
+    const MIN_QUOTE_NOTIONAL: Decimal = Decimal::from_parts(10, 0, 0, false, 0);
+
+    fn decimal_unit(decimals: u32) -> Decimal {
+        Decimal::new(1, decimals)
+    }
+
+    fn round_down(value: Decimal, decimals: u32) -> Decimal {
+        let unit = Self::decimal_unit(decimals);
+        (value / unit).floor() * unit
+    }
+
+    fn round_up(value: Decimal, decimals: u32) -> Decimal {
+        let unit = Self::decimal_unit(decimals);
+        (value / unit).ceil() * unit
+    }
+
+    fn quote_prices(
+        best_bid: Decimal,
+        best_ask: Decimal,
+        spread_bps: u32,
+        price_decimals: u32,
+    ) -> Option<(Decimal, Decimal)> {
+        if best_bid <= Decimal::ZERO || best_ask <= best_bid {
+            return None;
+        }
+        let mid = (best_bid + best_ask) / Decimal::from(2);
+        let half_spread = Decimal::from(spread_bps) / Decimal::from(20_000);
+        let bid = Self::round_down(mid * (Decimal::ONE - half_spread), price_decimals);
+        let ask = Self::round_up(mid * (Decimal::ONE + half_spread), price_decimals);
+        (bid > Decimal::ZERO && ask > bid).then_some((bid, ask))
+    }
+
+    fn quote_quantity(
+        &self,
+        instrument: &str,
+        mid: Decimal,
+        size_decimals: u32,
+    ) -> Option<Decimal> {
+        let info = self.instrument_info.get(instrument)?;
+        let min_size = Decimal::try_from(info.min_lmt_size).ok()?;
+        let from_notional = Self::MIN_QUOTE_NOTIONAL / mid;
+        Some(Self::round_up(from_notional.max(min_size), size_decimals))
+    }
+
+    fn active_attempts(&self, pair_id: u64) -> Vec<OrderAttempt> {
+        self.engine
+            .orders
+            .values()
+            .filter(|order| order.pair_id == pair_id && !order.phase.terminal())
+            .cloned()
+            .collect()
+    }
+
+    async fn quote_missing_layers(&mut self) {
+        if !self.config.live_order_submission
+            || !self.config.private_streams
+            || !self.strategy_ready()
+        {
+            return;
+        }
+        let now = get_micros_timestamp();
+        let instruments = self.config.instruments.clone();
+        let spreads = self.config.quote_spreads_bps.clone();
+        for instrument in instruments {
+            let Some(book) = self.engine.books.get(&instrument) else {
+                continue;
+            };
+            let (Some(best_bid), Some(best_ask)) = (book.best_bid(), book.best_ask()) else {
+                continue;
+            };
+            let Some(scale) = self
+                .cli
+                .market_scale(cli_to_lighter_market_id(&instrument).unwrap_or_default())
+                .ok()
+            else {
+                continue;
+            };
+            if !self.instrument_info.contains_key(&instrument) {
+                continue;
+            }
+            let mid = (best_bid + best_ask) / Decimal::from(2);
+            let Some(quantity) = self.quote_quantity(&instrument, mid, scale.size_decimals) else {
+                continue;
+            };
+            for spread_bps in spreads.iter().copied() {
+                if self.layers.contains_key(&spread_bps) {
+                    continue;
+                }
+                let Some((bid, ask)) =
+                    Self::quote_prices(best_bid, best_ask, spread_bps, scale.price_decimals)
+                else {
+                    continue;
+                };
+                let Ok(pair_id) = self.create_pair(&instrument, quantity, spread_bps, now) else {
+                    continue;
+                };
+                let Ok(bid_client_id) = self.plan_order(pair_id, Side::Bid, quantity, bid, now)
+                else {
+                    continue;
+                };
+                let Ok(ask_client_id) = self.plan_order(pair_id, Side::Ask, quantity, ask, now)
+                else {
+                    continue;
+                };
+                let params = vec![
+                    OrderParams {
+                        inst: instrument.clone(),
+                        side: OrderSide::BUY,
+                        size: quantity.to_string(),
+                        order_type: OrderType::PostOnly,
+                        price: Some(bid.to_string()),
+                        reduce_only: Some(false),
+                        client_order_id: Some(bid_client_id.to_string()),
+                        ..Default::default()
+                    },
+                    OrderParams {
+                        inst: instrument.clone(),
+                        side: OrderSide::SELL,
+                        size: quantity.to_string(),
+                        order_type: OrderType::PostOnly,
+                        price: Some(ask.to_string()),
+                        reduce_only: Some(false),
+                        client_order_id: Some(ask_client_id.to_string()),
+                        ..Default::default()
+                    },
+                ];
+                match self.cli.place_orders(params).await {
+                    Ok(_) => {
+                        self.layers.insert(
+                            spread_bps,
+                            QuoteLayerState {
+                                pair_id,
+                                spread_bps,
+                                expires_at_us: now.saturating_add(Self::PAIR_TIMEOUT_US),
+                                closing: false,
+                            },
+                        );
+                        info!(pair_id, spread_bps, bid = %bid, ask = %ask, quantity = %quantity, "three-layer pair quoted");
+                    }
+                    Err(error) => {
+                        for client_id in [bid_client_id, ask_client_id] {
+                            let _ = self.record(AccountEvent::OrderUpdated {
+                                client_id,
+                                exchange_id: format!("submission-rejected-{client_id}"),
+                                phase: OrderPhase::Rejected,
+                                cumulative_filled: Decimal::ZERO,
+                                timestamp_us: now,
+                            });
+                        }
+                        warn!(?error, pair_id, spread_bps, "pair quote submission failed")
+                    }
+                }
+            }
+        }
+    }
+
+    async fn finish_completed_layers(&mut self) {
+        let completed = self
+            .layers
+            .iter()
+            .filter_map(|(spread, layer)| {
+                (self.engine.pairs.get(&layer.pair_id).is_some_and(|pair| {
+                    pair.complete() || (layer.closing && pair.unmatched_exposure() == Decimal::ZERO)
+                }) && self.active_attempts(layer.pair_id).is_empty())
+                .then_some(*spread)
+            })
+            .collect::<Vec<_>>();
+        for spread in completed {
+            self.layers.remove(&spread);
+            info!(
+                spread_bps = spread,
+                "pair completed; layer is ready to re-quote"
+            );
+        }
+    }
+
+    async fn manage_quote_timeouts(&mut self) {
+        if !self.config.live_order_submission {
+            return;
+        }
+        let now = get_micros_timestamp();
+        let expired = self
+            .layers
+            .values_mut()
+            .filter(|layer| !layer.closing && now >= layer.expires_at_us)
+            .map(|layer| {
+                layer.closing = true;
+                layer.pair_id
+            })
+            .collect::<BTreeSet<_>>();
+        for pair_id in expired {
+            let attempts = self.active_attempts(pair_id);
+            let cancels = attempts
+                .iter()
+                .map(|order| CancelOrderParams {
+                    inst: self.engine.pairs[&pair_id].instrument.clone(),
+                    order_id: order.exchange_id.clone(),
+                    cli_order_id: Some(order.client_id.to_string()),
+                })
+                .collect::<Vec<_>>();
+            if !cancels.is_empty() {
+                if let Err(error) = self.cli.cancel_orders(cancels).await {
+                    warn!(?error, pair_id, "expired pair cancellation failed");
+                    continue;
+                }
+            }
+            self.try_submit_close(pair_id).await;
+        }
+        let closing = self
+            .layers
+            .values()
+            .filter(|layer| layer.closing)
+            .map(|layer| layer.pair_id)
+            .collect::<Vec<_>>();
+        for pair_id in closing {
+            self.try_submit_close(pair_id).await;
+        }
+    }
+
+    async fn try_submit_close(&mut self, pair_id: u64) {
+        let Some(pair) = self.engine.pairs.get(&pair_id).cloned() else {
+            return;
+        };
+        if !self.active_attempts(pair_id).is_empty() {
+            return;
+        }
+        let exposure = pair.unmatched_exposure();
+        if exposure == Decimal::ZERO {
+            return;
+        }
+        let Some(book) = self.engine.books.get(&pair.instrument) else {
+            return;
+        };
+        let (side, price, quantity) = if exposure > Decimal::ZERO {
+            (Side::Ask, book.best_bid(), exposure)
+        } else {
+            (Side::Bid, book.best_ask(), -exposure)
+        };
+        let Some(price) = price else { return };
+        let now = get_micros_timestamp();
+        let Ok(client_id) = self.plan_order(pair_id, side, quantity, price, now) else {
+            return;
+        };
+        let params = OrderParams {
+            inst: pair.instrument,
+            side: if side == Side::Bid {
+                OrderSide::BUY
+            } else {
+                OrderSide::SELL
+            },
+            size: quantity.to_string(),
+            order_type: OrderType::Ioc,
+            price: Some(price.to_string()),
+            reduce_only: Some(true),
+            time_in_force: Some(TimeInForce::IOC),
+            client_order_id: Some(client_id.to_string()),
+            ..Default::default()
+        };
+        if let Err(error) = self.cli.place_order(params).await {
+            warn!(
+                ?error,
+                pair_id, client_id, "reduce-only close submission failed"
+            );
+        } else {
+            info!(pair_id, client_id, quantity = %quantity, price = %price, "reduce-only close submitted");
+        }
+    }
+
     async fn keepalive_frame(&mut self, task_id: u64) {
         let channel = match task_id {
             10 => WsChannel::Lob(None),

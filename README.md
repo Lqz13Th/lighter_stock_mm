@@ -1,8 +1,9 @@
 # Lighter Stock MM
 
 Training project for an event-driven Lighter stock-perpetual market maker built
-on Extrema Infra 0.7.0 and perp_dex 0.2.2. It is a live runtime skeleton only;
-there is no quoting policy and order submission is disabled by default.
+on Extrema Infra 0.7.0 and perp_dex 0.2.2. Live submission remains disabled by
+default, but the first three-layer quote controller is implemented behind the
+existing safety flag.
 
 ## Current skeleton
 
@@ -22,6 +23,10 @@ there is no quoting policy and order submission is disabled by default.
 - The LighterExecution boundary rejects requests while live trading is off.
 - When private streams are enabled, account limits must confirm zero maker and
   taker fee ticks before readiness is granted.
+- With `live_order_submission = true`, the controller maintains one pair at
+  each configured spread (2/5/9 bps by default), expires pairs after 15
+  minutes, and uses reduce-only IOC orders to close unmatched exposure before
+  re-quoting.
 
 ## Run
 
@@ -35,7 +40,8 @@ account environment variables are required only when private_streams is enabled:
     cargo run
 
 Credentials are environment variables and should never be placed in the
-strategy config or journal. live_order_submission defaults to false.
+strategy config or journal. `live_order_submission` defaults to false; enable
+it only after reviewing the timeout and close behavior.
 
 ## Important recovery limit
 
