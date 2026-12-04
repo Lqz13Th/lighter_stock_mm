@@ -50,6 +50,7 @@ impl Engine {
                 id,
                 instrument,
                 quantity,
+                spread_bps,
                 timestamp_us,
             } => {
                 if *quantity <= Decimal::ZERO
@@ -67,6 +68,7 @@ impl Engine {
                         id: *id,
                         instrument: instrument.clone(),
                         target_quantity: *quantity,
+                        spread_bps: *spread_bps,
                         created_at_us: *timestamp_us,
                         bid: Leg::default(),
                         ask: Leg::default(),
@@ -291,6 +293,7 @@ mod tests {
                 id: 123,
                 instrument: "@110".into(),
                 quantity: Decimal::from(2),
+                spread_bps: 2,
                 timestamp_us: 1,
             })
             .unwrap();

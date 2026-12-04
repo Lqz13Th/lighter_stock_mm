@@ -59,6 +59,8 @@ pub struct OrderPair {
     pub id: PairId,
     pub instrument: String,
     pub target_quantity: Decimal,
+    #[serde(default)]
+    pub spread_bps: u32,
     pub created_at_us: u64,
     pub bid: Leg,
     pub ask: Leg,
@@ -189,6 +191,8 @@ pub enum AccountEvent {
         id: PairId,
         instrument: String,
         quantity: Decimal,
+        #[serde(default)]
+        spread_bps: u32,
         timestamp_us: u64,
     },
     OrderPlanned(OrderAttempt),

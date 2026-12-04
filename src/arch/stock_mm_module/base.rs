@@ -3,7 +3,7 @@ use std::{
     path::Path,
 };
 
-use extrema_infra::prelude::*;
+use extrema_infra::{arch::market_assets::api_data::utils_data::InstrumentInfo, prelude::*};
 use perp_dex::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -13,6 +13,8 @@ use super::{persistence::Journal, state::Engine};
 #[serde(default)]
 pub struct Config {
     pub instruments: Vec<String>,
+    #[serde(default = "default_quote_spreads_bps")]
+    pub quote_spreads_bps: Vec<u32>,
     pub private_streams: bool,
     pub live_order_submission: bool,
     pub journal_path: String,
@@ -25,6 +27,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             instruments: vec!["@110".into()],
+            quote_spreads_bps: vec![2, 5, 9],
             private_streams: false,
             live_order_submission: false,
             journal_path: "data/account.jsonl".into(),
@@ -48,6 +51,20 @@ pub struct StockMm {
     pub private_ready: bool,
     pub zero_fee_ready: bool,
     pub observed_positions: BTreeMap<String, rust_decimal::Decimal>,
+    pub instrument_info: BTreeMap<String, InstrumentInfo>,
+    pub layers: BTreeMap<u32, QuoteLayerState>,
+}
+
+#[derive(Debug, Clone)]
+pub struct QuoteLayerState {
+    pub pair_id: u64,
+    pub spread_bps: u32,
+    pub expires_at_us: u64,
+    pub closing: bool,
+}
+
+fn default_quote_spreads_bps() -> Vec<u32> {
+    vec![2, 5, 9]
 }
 
 impl StockMm {
@@ -69,6 +86,8 @@ impl StockMm {
             private_ready: false,
             zero_fee_ready: false,
             observed_positions: BTreeMap::new(),
+            instrument_info: BTreeMap::new(),
+            layers: BTreeMap::new(),
         })
     }
 
@@ -91,6 +110,7 @@ impl StockMm {
         &mut self,
         instrument: &str,
         quantity: rust_decimal::Decimal,
+        spread_bps: u32,
         timestamp_us: u64,
     ) -> Result<u64, String> {
         if !self
@@ -109,6 +129,7 @@ impl StockMm {
             id,
             instrument: instrument.to_owned(),
             quantity,
+            spread_bps,
             timestamp_us,
         })?;
         Ok(id)
@@ -141,5 +162,23 @@ impl StockMm {
             },
         ))?;
         Ok(client_id)
+    }
+
+    pub fn rebuild_quote_layers(&mut self, timeout_us: u64, _now_us: u64) {
+        self.layers.clear();
+        for pair in self.engine.pairs.values() {
+            if pair.spread_bps == 0 || pair.complete() {
+                continue;
+            }
+            self.layers.insert(
+                pair.spread_bps,
+                QuoteLayerState {
+                    pair_id: pair.id,
+                    spread_bps: pair.spread_bps,
+                    expires_at_us: pair.created_at_us.saturating_add(timeout_us),
+                    closing: false,
+                },
+            );
+        }
     }
 }

@@ -122,6 +122,7 @@ mod tests {
                     id: 10,
                     instrument: "@110".into(),
                     quantity: Decimal::from(2),
+                    spread_bps: 2,
                     timestamp_us: 1,
                 })
                 .unwrap();
