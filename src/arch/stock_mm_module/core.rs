@@ -209,6 +209,9 @@ impl EventHandler for StockMm {
     }
 
     async fn on_acc_pos(&mut self, msg: InfraMsg<Vec<WsAccPosition>>) {
+        // Lighter sends the complete position snapshot, including flat
+        // markets. Replace the cache so an empty snapshot clears stale state.
+        self.observed_positions.clear();
         for position in msg.data.iter() {
             self.observed_positions
                 .insert(position.inst.clone(), decimal(position.size));
@@ -568,12 +571,26 @@ impl StockMm {
         let Some(book) = self.engine.books.get(&pair.instrument) else {
             return;
         };
+        let Some(scale) = self
+            .cli
+            .market_scale(cli_to_lighter_market_id(&pair.instrument).unwrap_or_default())
+            .ok()
+        else {
+            return;
+        };
         let (side, price, quantity) = if exposure > Decimal::ZERO {
             (Side::Ask, book.best_bid(), exposure)
         } else {
             (Side::Bid, book.best_ask(), -exposure)
         };
         let Some(price) = price else { return };
+        // Fills arrive as floating-point wire values. Normalize the close size
+        // to the market's supported precision before signing the transaction.
+        let quantity = Self::round_down(quantity, scale.size_decimals);
+        if quantity <= Decimal::ZERO {
+            warn!(pair_id, exposure = %exposure, "timeout close exposure is below market size precision");
+            return;
+        }
         let now = get_micros_timestamp();
         let client_id = self.engine.next_client_order_id();
         if let Err(error) = self.record(AccountEvent::OrderPlanned(OrderAttempt {
@@ -609,6 +626,13 @@ impl StockMm {
             ..Default::default()
         };
         if let Err(error) = self.cli.place_order(params).await {
+            let _ = self.record(AccountEvent::OrderUpdated {
+                client_id,
+                exchange_id: format!("submission-rejected-{client_id}"),
+                phase: OrderPhase::Rejected,
+                cumulative_filled: Decimal::ZERO,
+                timestamp_us: now,
+            });
             warn!(
                 ?error,
                 pair_id, client_id, "reduce-only close submission failed"
@@ -873,6 +897,15 @@ mod tests {
         assert_eq!(
             StockMm::quote_prices(best_bid, best_ask, 10, 0),
             Some((Decimal::from(27_123), Decimal::from(27_133)))
+        );
+    }
+
+    #[test]
+    fn timeout_close_quantity_is_normalized_to_market_precision() {
+        let wire_quantity = Decimal::from_str_exact("0.000369000000000024").unwrap();
+        assert_eq!(
+            StockMm::round_down(wire_quantity, 6),
+            Decimal::from_str_exact("0.000369").unwrap()
         );
     }
 }
