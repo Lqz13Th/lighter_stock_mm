@@ -217,14 +217,15 @@ impl EventHandler for StockMm {
             self.observed_positions
                 .insert(position.inst.clone(), decimal(position.size));
         }
-        self.private_ready = self.positions_reconcile();
-        if !self.private_ready {
-            self.stale = true;
-            warn!("position differs from journal; suppressing strategy decisions");
+        // Position frames can race the account-trade/order frames that explain
+        // the same fill. REST reconciliation on scheduler 21 is authoritative
+        // for the readiness gate; do not fail-closed on a transient WS delta.
+        if !self.positions_reconcile() {
+            warn!("position differs from journal; waiting for REST reconciliation");
         }
         info!(
             positions = msg.data.len(),
-            reconciled = self.private_ready,
+            reconciled = self.positions_reconcile(),
             "position stream update"
         );
         self.keepalive_frame(12).await;
