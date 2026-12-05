@@ -45,7 +45,7 @@ impl Engine {
                 instrument, size, ..
             } => {
                 self.baseline_positions.insert(instrument.clone(), *size);
-            }
+            },
             AccountEvent::PairCreated {
                 id,
                 instrument,
@@ -75,7 +75,7 @@ impl Engine {
                         completed_at_us: None,
                     },
                 );
-            }
+            },
             AccountEvent::OrderPlanned(order) => {
                 if order.client_id == 0
                     || order.client_id >= (1u64 << 48)
@@ -113,7 +113,7 @@ impl Engine {
                 }
                 pair.leg_mut(order.side).attempts.push(order.client_id);
                 self.orders.insert(order.client_id, order.clone());
-            }
+            },
             AccountEvent::OrderUpdated {
                 client_id,
                 exchange_id,
@@ -150,7 +150,7 @@ impl Engine {
                         self.pending_fills.remove(&fill.key());
                     }
                 }
-            }
+            },
             AccountEvent::Fill(fill) => {
                 let key = fill.key();
                 if let Some(previous) = self.fills.get(&key) {
@@ -166,7 +166,7 @@ impl Engine {
                     self.pending_fills.insert(key.clone(), fill.clone());
                 }
                 self.fills.insert(key, fill.clone());
-            }
+            },
         }
         Ok(())
     }

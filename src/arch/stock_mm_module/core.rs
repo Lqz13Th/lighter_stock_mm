@@ -35,7 +35,7 @@ impl Strategy for StockMm {
                             .get(wanted)
                             .is_some_and(|i| i.state == InstrumentStatus::Live)
                     })
-                }
+                },
                 Err(error) => warn!(?error, "market metadata validation failed"),
             },
             Err(error) => warn!(?error, "market scale initialization failed"),
@@ -277,21 +277,21 @@ impl EventHandler for StockMm {
                 // This prevents an expired round from waiting on a delayed
                 // reconciliation callback before its exposure is closed.
                 self.manage_quote_timeouts().await;
-            }
+            },
             21 if self.config.private_streams => {
                 self.reconcile_private_state().await;
                 self.recover_canceled_round().await;
                 self.manage_quote_timeouts().await;
                 self.finish_completed_layers().await;
                 self.quote_missing_layers().await;
-            }
+            },
             21 => {
                 self.recover_canceled_round().await;
                 self.manage_quote_timeouts().await;
                 self.finish_completed_layers().await;
                 self.quote_missing_layers().await;
-            }
-            _ => {}
+            },
+            _ => {},
         }
     }
     async fn on_lagged(&mut self, key: TaskKey, skipped: u64) {
