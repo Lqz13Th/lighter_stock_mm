@@ -588,7 +588,10 @@ impl StockMm {
         let Some(price) = price else { return };
         // Fills arrive as floating-point wire values. Normalize the close size
         // to the market's supported precision before signing the transaction.
-        let quantity = Self::round_down(quantity, scale.size_decimals);
+        // Wire quantities can be a tiny bit below the intended lot after
+        // floating-point serialization (for example 0.000375999999...).
+        // Round up so a close does not leave a one-lot residual position.
+        let quantity = Self::round_up(quantity, scale.size_decimals);
         if quantity <= Decimal::ZERO {
             warn!(pair_id, exposure = %exposure, "timeout close exposure is below market size precision");
             return;
@@ -904,10 +907,10 @@ mod tests {
 
     #[test]
     fn timeout_close_quantity_is_normalized_to_market_precision() {
-        let wire_quantity = Decimal::from_str_exact("0.000369000000000024").unwrap();
+        let wire_quantity = Decimal::from_str_exact("0.0003759999999999779").unwrap();
         assert_eq!(
-            StockMm::round_down(wire_quantity, 6),
-            Decimal::from_str_exact("0.000369").unwrap()
+            StockMm::round_up(wire_quantity, 6),
+            Decimal::from_str_exact("0.000376").unwrap()
         );
     }
 }
