@@ -348,7 +348,7 @@ impl StockMm {
                             },
                         );
                         info!(pair_id, spread_ticks, bid = %bid, ask = %ask, quantity = %quantity, "three-layer pair quoted");
-                    }
+                    },
                     Err(error) => {
                         for client_id in [bid_client_id, ask_client_id] {
                             let _ = self.record(AccountEvent::OrderUpdated {
@@ -365,7 +365,7 @@ impl StockMm {
                         );
                         self.quote_retry_after_us = Some(now.saturating_add(60 * 1_000_000));
                         return;
-                    }
+                    },
                 }
             }
         }
@@ -700,11 +700,11 @@ impl StockMm {
                             warn!(?error, client_id, "open order reconciliation failed");
                         }
                     }
-                }
+                },
                 Err(error) => {
                     okay = false;
                     warn!(inst, ?error, "open-order reconciliation failed");
-                }
+                },
             }
             match self.cli.get_fills(Some(inst), Some(100)).await {
                 Ok(fills) => {
@@ -760,11 +760,11 @@ impl StockMm {
                             warn!(?error, "REST fill reconciliation failed");
                         }
                     }
-                }
+                },
                 Err(error) => {
                     okay = false;
                     warn!(inst, ?error, "recent fill reconciliation failed");
-                }
+                },
             }
         }
         match self.cli.get_positions(Some(&instruments)).await {
@@ -786,11 +786,11 @@ impl StockMm {
                         }) { okay = false; warn!(?error, inst, "baseline position journaling failed"); }
                     }
                 }
-            }
+            },
             Err(error) => {
                 okay = false;
                 warn!(?error, "position reconciliation failed");
-            }
+            },
         }
         self.private_ready = okay
             && self.zero_fee_ready
@@ -820,12 +820,12 @@ impl StockMm {
                     self.stale = true;
                     warn!(tier = %limits.user_tier, maker_fee_tick = limits.current_maker_fee_tick, taker_fee_tick = limits.current_taker_fee_tick, "nonzero Lighter fee tier; fail-closed");
                 }
-            }
+            },
             Err(error) => {
                 self.zero_fee_ready = false;
                 self.stale = true;
                 warn!(?error, "could not verify Lighter fee tier; fail-closed");
-            }
+            },
         }
     }
 
