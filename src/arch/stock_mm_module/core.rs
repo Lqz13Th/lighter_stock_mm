@@ -325,8 +325,11 @@ impl StockMm {
         if best_bid <= Decimal::ZERO || best_ask <= best_bid {
             return None;
         }
-        let bid = Self::round_down(best_bid, price_decimals);
-        let ask = bid + Self::decimal_unit(price_decimals) * Decimal::from(spread_ticks);
+        let unit = Self::decimal_unit(price_decimals);
+        let mid = (best_bid + best_ask) / Decimal::from(2);
+        let half_spread = unit * Decimal::from(spread_ticks) / Decimal::from(2);
+        let bid = Self::round_down(mid - half_spread, price_decimals);
+        let ask = Self::round_up(mid + half_spread, price_decimals);
         (bid > Decimal::ZERO && ask > bid).then_some((bid, ask))
     }
 
@@ -888,20 +891,20 @@ mod tests {
     use rust_decimal::Decimal;
 
     #[test]
-    fn tick_spreads_anchor_to_best_bid() {
-        let best_bid = Decimal::from(27_123);
-        let best_ask = Decimal::from(27_129);
+    fn tick_spreads_are_symmetric_around_mid() {
+        let best_bid = Decimal::from(99);
+        let best_ask = Decimal::from(101);
         assert_eq!(
             StockMm::quote_prices(best_bid, best_ask, 2, 0),
-            Some((Decimal::from(27_123), Decimal::from(27_125)))
+            Some((Decimal::from(99), Decimal::from(101)))
         );
         assert_eq!(
             StockMm::quote_prices(best_bid, best_ask, 6, 0),
-            Some((Decimal::from(27_123), Decimal::from(27_129)))
+            Some((Decimal::from(97), Decimal::from(103)))
         );
         assert_eq!(
             StockMm::quote_prices(best_bid, best_ask, 10, 0),
-            Some((Decimal::from(27_123), Decimal::from(27_133)))
+            Some((Decimal::from(95), Decimal::from(105)))
         );
     }
 
