@@ -261,6 +261,42 @@ impl Engine {
                 quantity_matches(applied, order.reported_filled)
             })
     }
+
+    /// Returns true when a quote pair has a terminal canceled/rejected leg,
+    /// is still incomplete, and all reported executions for that pair have
+    /// reached the fill ledger. The controller can safely cancel the sibling
+    /// and recover the round without racing a late fill event.
+    pub fn pair_requires_recovery(&self, pair_id: PairId) -> bool {
+        let Some(pair) = self.pairs.get(&pair_id) else {
+            return false;
+        };
+        if pair.complete() {
+            return false;
+        }
+
+        let attempts = pair
+            .bid
+            .attempts
+            .iter()
+            .chain(pair.ask.attempts.iter())
+            .filter_map(|id| self.orders.get(id));
+        let mut canceled_leg = false;
+        for order in attempts {
+            if matches!(order.phase, OrderPhase::Canceled | OrderPhase::Rejected) {
+                canceled_leg = true;
+            }
+            let applied: Decimal = self
+                .fills
+                .values()
+                .filter(|fill| fill.client_id == Some(order.client_id))
+                .map(|fill| fill.quantity)
+                .sum();
+            if !quantity_matches(applied, order.reported_filled) {
+                return false;
+            }
+        }
+        canceled_leg
+    }
 }
 
 fn apply_book_levels(
@@ -512,5 +548,72 @@ mod tests {
             .unwrap();
         assert_eq!(engine.pairs[&123].bid.filled, Decimal::from(2));
         assert!(engine.pending_fills.is_empty());
+    }
+
+    #[test]
+    fn canceled_incomplete_pair_requires_round_recovery() {
+        let mut engine = Engine::default();
+        create_pair(&mut engine);
+        engine
+            .apply(&AccountEvent::OrderPlanned(OrderAttempt {
+                client_id: 1,
+                pair_id: 123,
+                side: Side::Bid,
+                quantity: Decimal::from(2),
+                limit_price: Decimal::from(100),
+                exchange_id: None,
+                phase: OrderPhase::Planned,
+                updated_at_us: 1,
+                reported_filled: Decimal::ZERO,
+            }))
+            .unwrap();
+        engine
+            .apply(&AccountEvent::OrderPlanned(OrderAttempt {
+                client_id: 2,
+                pair_id: 123,
+                side: Side::Ask,
+                quantity: Decimal::from(2),
+                limit_price: Decimal::from(101),
+                exchange_id: None,
+                phase: OrderPhase::Planned,
+                updated_at_us: 1,
+                reported_filled: Decimal::ZERO,
+            }))
+            .unwrap();
+        engine
+            .apply(&AccountEvent::OrderUpdated {
+                client_id: 2,
+                exchange_id: "ask".into(),
+                phase: OrderPhase::Canceled,
+                cumulative_filled: Decimal::ZERO,
+                timestamp_us: 2,
+            })
+            .unwrap();
+        assert!(engine.pair_requires_recovery(123));
+
+        engine
+            .apply(&AccountEvent::OrderUpdated {
+                client_id: 1,
+                exchange_id: "bid".into(),
+                phase: OrderPhase::Filled,
+                cumulative_filled: Decimal::from(2),
+                timestamp_us: 3,
+            })
+            .unwrap();
+        engine
+            .apply(&AccountEvent::Fill(Fill {
+                instrument: "@110".into(),
+                execution_id: "recovery-fill".into(),
+                exchange_order_id: "bid".into(),
+                client_id: Some(1),
+                side: Side::Bid,
+                quantity: Decimal::from(2),
+                price: Decimal::from(100),
+                fee_quote: Decimal::ZERO,
+                fee_raw: 0,
+                timestamp_us: 3,
+            }))
+            .unwrap();
+        assert!(engine.pair_requires_recovery(123));
     }
 }

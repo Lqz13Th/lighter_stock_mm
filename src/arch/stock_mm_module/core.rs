@@ -204,6 +204,7 @@ impl EventHandler for StockMm {
                 warn!(?error, client_id = id, "order reconciliation rejected");
             }
         }
+        self.recover_canceled_round().await;
         self.keepalive_frame(11).await;
         self.finish_completed_layers().await;
     }
@@ -263,6 +264,7 @@ impl EventHandler for StockMm {
                 }
             }
         }
+        self.recover_canceled_round().await;
         self.keepalive_frame(msg.task_id).await;
         self.finish_completed_layers().await;
     }
@@ -281,11 +283,13 @@ impl EventHandler for StockMm {
             }
             21 if self.config.private_streams => {
                 self.reconcile_private_state().await;
+                self.recover_canceled_round().await;
                 self.manage_quote_timeouts().await;
                 self.finish_completed_layers().await;
                 self.quote_missing_layers().await;
             }
             21 => {
+                self.recover_canceled_round().await;
                 self.manage_quote_timeouts().await;
                 self.finish_completed_layers().await;
                 self.quote_missing_layers().await;
@@ -486,6 +490,30 @@ impl StockMm {
             self.layers.clear();
             info!(spreads = ?self.config.quote_spreads_ticks, "all pairs completed; starting a new round");
         }
+    }
+
+    /// A post-only leg can be canceled by the exchange when the book moves
+    /// across its price immediately after submission. Treat that as a failed
+    /// round instead of leaving the sibling order exposed by itself.
+    async fn recover_canceled_round(&mut self) {
+        if !self.config.live_order_submission || self.round_closing || self.layers.is_empty() {
+            return;
+        }
+        let Some(pair_id) = self.layers.values().find_map(|layer| {
+            self.engine
+                .pair_requires_recovery(layer.pair_id)
+                .then_some(layer.pair_id)
+        }) else {
+            return;
+        };
+
+        self.round_closing = true;
+        for layer in self.layers.values_mut() {
+            layer.closing = true;
+            layer.cancel_submitted = false;
+        }
+        warn!(pair_id, "quote leg canceled; recovering the round");
+        self.manage_quote_timeouts().await;
     }
 
     async fn manage_quote_timeouts(&mut self) {
