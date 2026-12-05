@@ -274,6 +274,10 @@ impl EventHandler for StockMm {
                 for id in [10, 11, 12, 13] {
                     self.keepalive_frame(id).await;
                 }
+                // Run timeout recovery from the fast health scheduler too.
+                // This prevents an expired round from waiting on a delayed
+                // reconciliation callback before its exposure is closed.
+                self.manage_quote_timeouts().await;
             }
             21 if self.config.private_streams => {
                 self.reconcile_private_state().await;
