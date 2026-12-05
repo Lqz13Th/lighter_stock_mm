@@ -419,6 +419,26 @@ impl StockMm {
         if self.layers.is_empty() {
             return;
         }
+        // A pair whose orders were both rejected/canceled without any fill is
+        // already flat. Remove it so the spread can be quoted again instead
+        // of repeatedly entering round recovery forever.
+        let flat_failed_spreads = self
+            .layers
+            .iter()
+            .filter_map(|(spread_ticks, layer)| {
+                let pair = self.engine.pairs.get(&layer.pair_id)?;
+                (self.active_attempts(layer.pair_id).is_empty()
+                    && pair.unmatched_exposure() == Decimal::ZERO
+                    && self.engine.pair_requires_recovery(layer.pair_id))
+                .then_some(*spread_ticks)
+            })
+            .collect::<Vec<_>>();
+        for spread_ticks in flat_failed_spreads {
+            self.layers.remove(&spread_ticks);
+        }
+        if self.layers.is_empty() {
+            return;
+        }
         let Some(pair_id) = self.layers.values().find_map(|layer| {
             self.engine
                 .pair_requires_recovery(layer.pair_id)
