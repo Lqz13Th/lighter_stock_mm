@@ -496,7 +496,30 @@ impl StockMm {
     /// across its price immediately after submission. Treat that as a failed
     /// round instead of leaving the sibling order exposed by itself.
     async fn recover_canceled_round(&mut self) {
-        if !self.config.live_order_submission || self.round_closing || self.layers.is_empty() {
+        if !self.config.live_order_submission || self.round_closing {
+            return;
+        }
+        // Runtime quote layers are not persisted. Restore any incomplete
+        // canceled pair from the journal before deciding whether recovery is
+        // needed, so a restart cannot bypass an existing naked position.
+        let now = get_micros_timestamp();
+        let recovery_pairs = self
+            .engine
+            .pairs
+            .values()
+            .filter(|pair| self.engine.pair_requires_recovery(pair.id))
+            .map(|pair| (pair.id, pair.spread_bps))
+            .collect::<Vec<_>>();
+        for (pair_id, spread_ticks) in recovery_pairs {
+            self.layers.entry(spread_ticks).or_insert(QuoteLayerState {
+                pair_id,
+                spread_bps: spread_ticks,
+                expires_at_us: now,
+                closing: false,
+                cancel_submitted: false,
+            });
+        }
+        if self.layers.is_empty() {
             return;
         }
         let Some(pair_id) = self.layers.values().find_map(|layer| {
