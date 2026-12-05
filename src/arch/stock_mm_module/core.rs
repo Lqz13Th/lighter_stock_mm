@@ -274,6 +274,10 @@ impl EventHandler for StockMm {
                 for id in [10, 11, 12, 13] {
                     self.keepalive_frame(id).await;
                 }
+                // Run timeout recovery from the fast health scheduler too.
+                // This prevents an expired round from waiting on a delayed
+                // reconciliation callback before its exposure is closed.
+                self.manage_quote_timeouts().await;
             }
             21 if self.config.private_streams => {
                 self.reconcile_private_state().await;
@@ -591,10 +595,11 @@ impl StockMm {
         let Some(price) = price else { return };
         // Fills arrive as floating-point wire values. Normalize the close size
         // to the market's supported precision before signing the transaction.
-        // Wire quantities can be a tiny bit below the intended lot after
-        // floating-point serialization (for example 0.000375999999...).
-        // Round up so a close does not leave a one-lot residual position.
-        let quantity = Self::round_up(quantity, scale.size_decimals);
+        // A wire value can be a tiny bit above its exact lot (for example
+        // 0.000377000000000000002...). Rounding upward would turn that into
+        // the next lot and make the pair ledger reject the close as an
+        // overfill, so use decimal rounding at the market precision.
+        let quantity = quantity.round_dp(scale.size_decimals);
         if quantity <= Decimal::ZERO {
             warn!(pair_id, exposure = %exposure, "timeout close exposure is below market size precision");
             return;
@@ -912,8 +917,13 @@ mod tests {
     fn timeout_close_quantity_is_normalized_to_market_precision() {
         let wire_quantity = Decimal::from_str_exact("0.0003759999999999779").unwrap();
         assert_eq!(
-            StockMm::round_up(wire_quantity, 6),
+            wire_quantity.round_dp(6),
             Decimal::from_str_exact("0.000376").unwrap()
+        );
+        let wire_quantity = Decimal::from_str_exact("0.0003770000000000000022100377").unwrap();
+        assert_eq!(
+            wire_quantity.round_dp(6),
+            Decimal::from_str_exact("0.000377").unwrap()
         );
     }
 }
