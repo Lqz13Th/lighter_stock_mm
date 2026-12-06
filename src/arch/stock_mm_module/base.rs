@@ -393,7 +393,10 @@ impl StockMm {
     /// across its price immediately after submission. Treat that as a failed
     /// round instead of leaving the sibling order exposed by itself.
     pub(crate) async fn recover_canceled_round(&mut self) {
-        if !self.config.live_order_submission || self.round_closing {
+        if !self.config.live_order_submission
+            || self.round_closing
+            || (self.config.private_streams && !self.private_ready)
+        {
             return;
         }
         // Runtime quote layers are not persisted. Restore any incomplete
@@ -457,7 +460,9 @@ impl StockMm {
     }
 
     pub(crate) async fn manage_quote_timeouts(&mut self) {
-        if !self.config.live_order_submission {
+        if !self.config.live_order_submission
+            || (self.config.private_streams && !self.private_ready)
+        {
             return;
         }
         let now = get_micros_timestamp();
@@ -719,23 +724,23 @@ impl StockMm {
                         let Some(order) = self.engine.orders.get(&client_id) else {
                             continue;
                         };
-                        // Lighter's recent-fill endpoint can include older
-                        // executions after a journal reset. Client IDs are
-                        // local and may be reused, so reject fills that predate
-                        // the current order's first exchange update.
-                        if fill.timestamp < order.updated_at_us {
-                            continue;
-                        }
-                        // WS order/fill events are authoritative. A REST
-                        // replay with a different exchange order identity is
-                        // stale or from a reused local client ID; ignore it
-                        // instead of putting the strategy into fail-closed
-                        // reconciliation.
+                        // Once the exchange order identity is known, it is the
+                        // authoritative key. The order update can arrive after
+                        // the trade timestamp, so comparing the fill timestamp
+                        // with `updated_at_us` would discard a real partial fill
+                        // and leave a naked position unrecoverable.
                         if order
                             .exchange_id
                             .as_deref()
                             .is_some_and(|known| known != fill.order_id)
                         {
+                            continue;
+                        }
+                        // Before the exchange acknowledges an order identity,
+                        // retain the timestamp guard to avoid replaying a stale
+                        // fill against a reused local client ID after a journal
+                        // reset.
+                        if order.exchange_id.is_none() && fill.timestamp < order.updated_at_us {
                             continue;
                         }
                         let side = if fill.side == OrderSide::BUY {
