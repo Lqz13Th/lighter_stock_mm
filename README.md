@@ -59,3 +59,11 @@ the fee currency conversion has not yet been verified.
 
 The next phase will add a replay/backtest adapter that feeds recorded market
 and simulated execution events into the same deterministic account engine.
+
+## Controller design note
+
+The planned two-pair campaign lifecycle, inventory limit, tau pause, EWMA
+volatility buffer, inventory skew, and post-only validation rules are documented
+in [`specs/live-skeleton/campaign-inventory-volatility-model.md`](specs/live-skeleton/campaign-inventory-volatility-model.md).
+That document is a strategy design specification; it does not enable live
+submission or change the current `core.rs` adapter boundary.
