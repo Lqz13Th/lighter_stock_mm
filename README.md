@@ -67,3 +67,5 @@ volatility buffer, inventory skew, and post-only validation rules are documented
 in [`specs/live-skeleton/campaign-inventory-volatility-model.md`](specs/live-skeleton/campaign-inventory-volatility-model.md).
 That document is a strategy design specification; it does not enable live
 submission or change the current `core.rs` adapter boundary.
+
+The [offline campaign backtest](backtest/README.md) documents the 1,000q US100 baseline and how to reproduce the A/B replay and charts.

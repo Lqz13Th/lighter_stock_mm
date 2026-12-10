@@ -19,6 +19,7 @@ ENV/
 **/.env.*
 
 # ===== Data Files =====
+/backtest/results/
 *.csv
 *.parquet
 *.h5
