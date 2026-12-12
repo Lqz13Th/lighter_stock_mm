@@ -1,6 +1,6 @@
 import pytest
 
-from campaign_backtest import CampaignBacktester, CampaignConfig
+from campaign_backtest import AvellanedaStoikovConfig, CampaignBacktester, CampaignConfig
 from event_backtest import Event
 from full_campaign_backtest import LighterBookState, StreamingCampaign, make_config
 
@@ -29,6 +29,19 @@ def test_short_inventory_moves_only_ask_away():
     assert engine._quote_prices(100.0, 101.0, 0) == (100.0, 103.0)
 
 
+def test_minimum_base_spread_is_the_total_width_before_layers_and_skew():
+    cfg = make_config(1500)
+    cfg.minimum_base_spread_ticks = 10
+    cfg.inventory_skew_at_cap_ticks = 8
+    engine = CampaignBacktester(cfg)
+    assert engine._quote_prices(25709.0, 25712.0, 0) == (25706.0, 25716.0)
+    assert engine._quote_prices(25709.0, 25712.0, 2) == (25704.0, 25718.0)
+    assert engine._quote_prices(25709.0, 25712.0, 4) == (25702.0, 25720.0)
+    assert engine._quote_prices(25700.0, 25714.0, 0) == (25700.0, 25714.0)
+    engine.inventory = cfg.max_inventory / 2
+    assert engine._quote_prices(25709.0, 25712.0, 0) == (25701.0, 25716.0)
+
+
 def test_tau_is_monotone_in_inventory():
     engine = CampaignBacktester(CampaignConfig(
         order_size=1.0,
@@ -43,6 +56,33 @@ def test_tau_is_monotone_in_inventory():
     assert values == sorted(values)
     assert values[0] == 0
     assert values[-1] == 300_000_000_000
+
+
+def test_as_quote_leans_toward_flat_and_keeps_layers_post_only():
+    config = make_config(0, 100)
+    config.avellaneda_stoikov = AvellanedaStoikovConfig()
+    engine = CampaignBacktester(config)
+    engine.as_variance_per_second = 16.0
+    assert engine._quote_prices(26000, 26001, 0) == (25999, 26002)
+    engine.inventory = -0.5
+    assert engine._quote_prices(26000, 26001, 0) == (26000, 26006)
+    assert engine._quote_prices(26000, 26001, 2) == (25998, 26008)
+    engine.inventory = 0.5
+    assert engine._quote_prices(26000, 26001, 0) == (25995, 26001)
+    assert engine._quote_prices(26000, 26001, 2) == (25993, 26003)
+
+
+@pytest.mark.parametrize("cap_q", [100, 1000])
+def test_skew_ramp_uses_configured_cap_and_widens_only_the_risk_side(cap_q):
+    cfg = make_config(0, cap_q)
+    cfg.inventory_skew_at_cap_ticks = 8
+    engine = CampaignBacktester(cfg)
+    engine.inventory = 5 * cfg.order_size
+    assert engine._inventory_skew_ticks() == 2
+    engine.inventory = -cfg.max_inventory / 2
+    assert engine._quote_prices(26000, 26001, 2) == (25998, 26008)
+    engine.inventory = cfg.max_inventory
+    assert engine._quote_prices(26000, 26001, 0) == (25992, 26001)
 
 
 def test_archive_default_scales_tau_to_1000q_hard_limit():
@@ -119,6 +159,19 @@ def fill_leg(engine, pair_id, side, qty, ts_ns):
     engine._detect_triggers(ts_ns)
 
 
+def test_price_index_keeps_order_id_fill_priority_between_eligible_prices():
+    engine = CampaignBacktester(CampaignConfig(volatility_enabled=False))
+    assert engine._create_campaign(0, 100, 101)
+    assert engine._create_campaign(1, 101, 102)
+    older = engine.pairs[engine.campaigns[1].pair_ids[0]].bid_id
+    newer = engine.pairs[engine.campaigns[2].pair_ids[0]].bid_id
+    trade = Event(2, "trade", "lighter", "181", price=100, qty=1, aggressor="sell")
+    engine._fill_trade(trade)
+    assert [fill.order_id for fill in engine.fills] == [older]
+    engine._fill_trade(trade)
+    assert [fill.order_id for fill in engine.fills] == [older, newer]
+
+
 @pytest.mark.parametrize("side, opposite", [("bid", "ask"), ("ask", "bid")])
 def test_campaign_schedules_one_successor_on_two_complete_same_side_legs(side, opposite):
     engine = CampaignBacktester(CampaignConfig(tau_soft_inventory=10.0))
@@ -137,6 +190,108 @@ def test_campaign_schedules_one_successor_on_two_complete_same_side_legs(side, o
         fill_leg(engine, pair_id, opposite, 1.0, 4)
     assert engine.campaign_triggers == 1
     assert sum(action == "campaign" for _, action, _ in engine.pending) == 1
+
+
+@pytest.mark.parametrize("side", ["bid", "ask"])
+def test_three_layer_campaign_waits_for_all_three_legs_on_one_side(side):
+    engine = CampaignBacktester(CampaignConfig(layer_offsets_ticks=(0, 2, 4), tau_max_sec=0))
+    assert engine._create_campaign(0, 100, 101)
+    first, second, third = engine.campaigns[1].pair_ids
+    fill_leg(engine, first, side, 1, 1)
+    fill_leg(engine, second, side, 1, 2)
+    assert not engine.pending
+    fill_leg(engine, third, side, 1, 3)
+    assert engine.pending == [(3, "campaign", None)]
+
+
+def test_ascending_layers_use_actual_quantity_for_capacity_triggers_and_pair_pnl():
+    cfg = CampaignConfig(
+        max_inventory=6, layer_offsets_ticks=(0, 2, 4), ascending_layer_sizes=True,
+        tau_max_sec=0, volatility_enabled=False,
+    )
+    runner = StreamingCampaign(cfg)
+    engine = runner.engine
+    engine.inventory = 1
+    assert not engine._create_campaign(0, 100, 101)
+    engine.inventory = 0
+    assert engine._create_campaign(0, 100, 101)
+    first, second, third = engine.campaigns[1].pair_ids
+    assert [engine.pairs[i].bid_quantity for i in (first, second, third)] == [1, 2, 3]
+    assert engine._pending_exposure() == (6, 6)
+    fill_leg(engine, first, "bid", 1, 1)
+    fill_leg(engine, second, "bid", 2, 2)
+    fill_leg(engine, third, "bid", 2, 3)
+    fill_leg(engine, third, "ask", 1, 4)
+    runner._record_completed_pairs()
+    assert not engine.pending and not runner.realized_pairs
+    fill_leg(engine, third, "bid", 1, 5)
+    assert engine.pending == [(5, "campaign", None)]
+    fill_leg(engine, third, "ask", 2, 6)
+    runner._record_completed_pairs()
+    assert runner.realized_pairs == {third}
+    assert runner.realized_pnl == 27
+    engine._process_pending(7, 100, 101)
+    replacement = engine.campaigns[1].pair_ids[2]
+    assert replacement != third and engine.pairs[replacement].bid_quantity == 3
+    assert engine.campaigns_created == 1
+
+
+def test_inventory_scaled_campaign_and_replacement_use_current_headroom_fraction():
+    engine = CampaignBacktester(CampaignConfig(
+        max_inventory=10, layer_offsets_ticks=(0, 2), ascending_layer_sizes=True,
+        inventory_size_multiplier=1.1, volatility_enabled=False,
+    ))
+    engine.inventory = 10
+    assert not engine._create_campaign(0, 100, 101)
+    engine.inventory = 5
+    assert engine._create_campaign(0, 100, 101)
+    first, second = engine.campaigns[1].pair_ids
+    first_qty, second_qty = (engine.pairs[i].bid_quantity for i in (first, second))
+    assert (first_qty, second_qty) == pytest.approx((0.55, 1.1))
+    fill_leg(engine, second, "bid", second_qty, 1)
+    fill_leg(engine, second, "ask", second_qty, 2)
+    fill_leg(engine, first, "bid", first_qty, 3)
+    engine._process_pending(4, 100, 101)
+    replacement = engine.pairs[engine.campaigns[1].pair_ids[1]]
+    assert replacement.pair_id != second
+    assert replacement.bid_quantity == pytest.approx(0.979)
+
+
+@pytest.mark.parametrize("mode, bid, ask", [("down", .95, .95), ("up", 1.05, 1.05), ("skew", 1.05, .95)])
+def test_size_modes_set_the_same_targets_on_each_campaign_layer(mode, bid, ask):
+    engine = CampaignBacktester(CampaignConfig(max_inventory=10, size_mode=mode))
+    engine.inventory = -5
+    assert engine._create_campaign(0, 100, 101)
+    for pair in engine.pairs.values():
+        assert (pair.bid_quantity, pair.ask_quantity) == pytest.approx((bid, ask))
+
+
+def test_skewed_pair_uses_separate_fill_targets_and_realizes_only_matched_size():
+    runner = StreamingCampaign(CampaignConfig(
+        max_inventory=10, size_mode="skew", volatility_enabled=False, tau_max_sec=0,
+    ))
+    engine = runner.engine
+    engine.inventory = 5
+    assert engine._create_campaign(0, 100, 101)
+    first, second = engine.campaigns[1].pair_ids
+    assert (engine.pairs[first].bid_quantity, engine.pairs[first].ask_quantity) == pytest.approx((.95, 1.05))
+    assert not engine._can_add_pairs(1, 4, 1)
+    assert engine._can_add_pairs(1, 1, 4)
+    for pair_id in (first, second):
+        fill_leg(engine, pair_id, "ask", 1, 1)
+    fill_leg(engine, first, "bid", .95, 2)
+    runner._record_completed_pairs()
+    assert not engine.pending and runner.realized_pnl == 0
+    fill_leg(engine, first, "ask", .05, 3)
+    runner._record_completed_pairs()
+    assert runner.realized_pairs == {first}
+    assert runner.realized_pnl == pytest.approx(.95 * 3)
+    fill_leg(engine, second, "ask", .05, 4)
+    assert (4, "campaign", None) in engine.pending
+    engine._process_pending(5, 100, 101)
+    replacement = engine.pairs[engine.campaigns[1].pair_ids[0]]
+    assert replacement.pair_id != first
+    assert (replacement.bid_quantity, replacement.ask_quantity) == pytest.approx((.95, 1.05))
 
 
 def test_replacement_is_tracked_in_its_original_layer_and_completed_pair_stays_in_history():

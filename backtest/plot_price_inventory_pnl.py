@@ -18,6 +18,7 @@ import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from matplotlib.ticker import PercentFormatter
 
 
 def sampled(frame: pd.DataFrame, limit: int) -> pd.DataFrame:
@@ -88,6 +89,8 @@ def main() -> None:
     parser.add_argument("--fills", type=Path, help="Matching replay fills.csv for FIFO PnL")
     parser.add_argument("--inventory-cap", type=float,
                         help="Inventory cap in position units. Defaults to the replay summary cap.")
+    parser.add_argument("--pnl-percent", action="store_true",
+                        help="Plot PnL as a percentage of inventory cap times starting mid.")
     parser.add_argument("--title", default="Lighter US100 campaign replay")
     parser.add_argument("--max-line-points", type=int, default=5000)
     parser.add_argument("--max-scatter-points", type=int, default=8000)
@@ -117,11 +120,13 @@ def main() -> None:
             fifo = fifo_pnl_series(equity, fills)
             frame = pd.concat([frame.reset_index(drop=True), fifo], axis=1)
             account_pnl = equity["equity"].reset_index(drop=True)
+            # FIFO lots and replay cash accumulate in different orders. Allow one
+            # microdollar for rounding across long replays with many fills.
             if not np.allclose(
                 frame["fifo_realized_pnl"] + frame["fifo_unrealized_pnl"],
                 account_pnl,
                 rtol=0,
-                atol=1e-7,
+                atol=1e-6,
             ):
                 raise ValueError("FIFO realized and unrealized PnL do not reconcile to account equity")
             frame["account_pnl"] = account_pnl
@@ -139,6 +144,14 @@ def main() -> None:
         frame["inventory_fraction"] = frame["inventory"] / inventory_cap
         inventory_column = "inventory_fraction"
         inventory_label = "Inventory / cap"
+
+    pnl_scale = 1.0
+    if args.pnl_percent:
+        if inventory_cap is None:
+            parser.error("--pnl-percent requires an inventory cap")
+        pnl_scale = inventory_cap * float(frame["mid"].iloc[0])
+        if not np.isfinite(pnl_scale) or pnl_scale <= 0:
+            parser.error("starting cap notional must be finite and positive")
 
     frame["time"] = pd.to_datetime(frame["timestamp_us"], unit="us", utc=True)
     line = sampled(frame, args.max_line_points)
@@ -161,19 +174,28 @@ def main() -> None:
         sharex=False,
         gridspec_kw={"height_ratios": [1] * pnl_panel_count + [1.25, 1.05]},
     )
-    fig.suptitle(args.title, fontsize=15)
+    title = args.title
+    if args.pnl_percent:
+        title += f"\nStarting cap notional ${pnl_scale:,.0f}"
+    fig.suptitle(title, fontsize=15)
 
     for axis, (column, title, color) in zip(axes, pnl_panels):
-        axis.plot(line["time"], line[column], color=color, linewidth=1.25)
+        axis.plot(line["time"], line[column] / pnl_scale, color=color, linewidth=1.25)
         axis.axhline(0.0, color="black", linewidth=0.8, alpha=0.55)
-        axis.set_ylabel("PnL (USD)")
+        if args.pnl_percent:
+            axis.yaxis.set_major_formatter(PercentFormatter(xmax=1, decimals=2))
+            axis.set_ylabel("PnL / cap notional")
+            if column == "account_pnl":
+                title += f" | Final {frame[column].iloc[-1] / pnl_scale:+.3%}"
+        else:
+            axis.set_ylabel("PnL (USD)")
         axis.set_title(title)
         axis.grid(alpha=0.25)
 
     if args.fills:
         axes[0].set_title("Realized PnL")
         axes[0].lines[0].set_label("Closed FIFO inventory")
-        axes[0].plot(line["time"], line["pnl"], "--", color="tab:purple", label="Completed pairs")
+        axes[0].plot(line["time"], line["pnl"] / pnl_scale, "--", color="tab:purple", label="Completed pairs")
         axes[0].legend(loc="upper left")
 
     price_axis, scatter_axis = axes[-2:]
@@ -254,6 +276,10 @@ def main() -> None:
             "turnover_both_sides": turnover,
             "account_pnl_bps_of_turnover": float(frame["account_pnl"].iloc[-1] / turnover * 10_000) if turnover else 0.0,
         })
+    if args.pnl_percent:
+        summary["starting_cap_notional_usd"] = pnl_scale
+        for column, _, _ in pnl_panels:
+            summary[f"final_{column}_pct_of_cap_notional"] = float(frame[column].iloc[-1] / pnl_scale * 100)
 
     fig.tight_layout(rect=(0, 0, 1, 0.97))
     args.output.parent.mkdir(parents=True, exist_ok=True)

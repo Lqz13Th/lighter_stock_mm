@@ -17,20 +17,32 @@ from __future__ import annotations
 import argparse
 import json
 import math
+from bisect import bisect_left, bisect_right, insort
 from collections import deque
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Literal
 
 import pandas as pd
 
 from event_backtest import Event, InstrumentConfig, load_events
+
+SizeMode = Literal["flat", "down", "up", "skew"]
+
+
+@dataclass(frozen=True)
+class AvellanedaStoikovConfig:
+    gamma: float = 0.0005
+    kappa: float = 1.5
+    horizon_seconds: float = 10.0
+    variance_ewma_alpha: float = 0.05
 
 
 @dataclass
 class CampaignConfig:
     tick_size: float = 1.0
     order_size: float = 1.0
-    layer_offsets_ticks: tuple[int, int] = (0, 2)
+    layer_offsets_ticks: tuple[int, ...] = (0, 2)
     max_inventory: float = 10.0
     inventory_skew_scale: float = 5.0
     inventory_skew_max_ticks: int = 2
@@ -43,6 +55,12 @@ class CampaignConfig:
     volatility_max_buffer_ticks: int = 10
     maker_fee_bps: float = 0.0
     max_live_orders: int | None = None
+    inventory_skew_at_cap_ticks: int | None = None
+    avellaneda_stoikov: AvellanedaStoikovConfig | None = None
+    ascending_layer_sizes: bool = False
+    inventory_size_multiplier: float | None = None
+    size_mode: SizeMode | None = None
+    minimum_base_spread_ticks: int = 0
 
 
 @dataclass
@@ -76,9 +94,15 @@ class PairState:
     offset_ticks: int
     bid_id: int
     ask_id: int
+    bid_quantity: float
+    ask_quantity: float
     bid_filled: float = 0.0
     ask_filled: float = 0.0
     replacement_scheduled: bool = False
+
+    def complete(self) -> bool:
+        return (self.bid_filled + 1e-12 >= self.bid_quantity
+                and self.ask_filled + 1e-12 >= self.ask_quantity)
 
 
 @dataclass
@@ -96,8 +120,23 @@ class CampaignBacktester:
             raise ValueError("max_inventory must be at least one order_size")
         if not cfg.layer_offsets_ticks:
             raise ValueError("at least one layer is required")
+        if cfg.minimum_base_spread_ticks < 0:
+            raise ValueError("minimum base spread must be nonnegative")
+        if cfg.size_mode and (cfg.ascending_layer_sizes or cfg.inventory_size_multiplier is not None):
+            raise ValueError("size_mode requires a fixed base size on all layers")
         self.cfg = cfg
+        layer_count = len(cfg.layer_offsets_ticks)
+        self.layer_sizes = tuple(
+            cfg.order_size * (i + 1 if cfg.ascending_layer_sizes else 1)
+            for i in range(layer_count)
+        )
+        self.base_size_by_offset = dict(zip(cfg.layer_offsets_ticks, self.layer_sizes, strict=True))
+        total_q = layer_count * (layer_count + 1) // 2 if cfg.ascending_layer_sizes else layer_count
+        self.campaign_quantity = total_q * cfg.order_size
         self.orders: dict[int, SimOrder] = {}
+        self.live_orders: dict[int, SimOrder] = {}
+        self.live_prices: dict[str, list[tuple[float, int]]] = {"bid": [], "ask": []}
+        self.live_quantity = {"bid": 0.0, "ask": 0.0}
         self.pairs: dict[int, PairState] = {}
         self.campaigns: dict[int, CampaignState] = {}
         self.pending: list[tuple[int, str, int | None]] = []
@@ -113,6 +152,8 @@ class CampaignBacktester:
         self.last_mid: float | None = None
         self.vol_var = 0.0
         self.mid_history: deque[tuple[int, float]] = deque(maxlen=2048)
+        self.as_variance_sample: tuple[int, float] | None = None
+        self.as_variance_per_second = 0.0
         self.campaign_triggers = 0
         self.campaigns_created = 0
         self.quotes_created = 0
@@ -133,6 +174,21 @@ class CampaignBacktester:
             self.vol_var = alpha * ret * ret + (1.0 - alpha) * self.vol_var
         self.last_mid = mid
         self.mid_history.append((ts_ns, mid))
+        if self.cfg.avellaneda_stoikov is not None:
+            self._update_as_variance(ts_ns, mid)
+
+    def _update_as_variance(self, ts_ns: int, mid: float) -> None:
+        if self.as_variance_sample is not None:
+            last_ns, last_mid = self.as_variance_sample
+            seconds = (ts_ns - last_ns) / 1e9
+            if seconds < 1:
+                return
+            movement = (mid - last_mid) / self.cfg.tick_size
+            alpha = self.cfg.avellaneda_stoikov.variance_ewma_alpha
+            self.as_variance_per_second = (
+                alpha * movement ** 2 / seconds + (1.0 - alpha) * self.as_variance_per_second
+            )
+        self.as_variance_sample = ts_ns, mid
 
     def _vol_buffer_ticks(self, mid: float) -> int:
         if not self.cfg.volatility_enabled or mid <= 0:
@@ -142,9 +198,16 @@ class CampaignBacktester:
         return min(self.cfg.volatility_max_buffer_ticks, max(0, math.ceil(raw)))
 
     def _inventory_skew_ticks(self) -> int:
+        inventory = abs(self.inventory)
         scale = max(self.cfg.inventory_skew_scale, self.cfg.order_size)
-        ratio = min(abs(self.inventory) / scale, 1.0)
-        return int(round(ratio * self.cfg.inventory_skew_max_ticks))
+        base_skew = self.cfg.inventory_skew_max_ticks
+        cap = self.cfg.max_inventory
+        skew_at_cap = self.cfg.inventory_skew_at_cap_ticks
+        if skew_at_cap is None or inventory <= scale or cap <= scale:
+            return round(base_skew * min(inventory / scale, 1.0))
+
+        progress = min((inventory - scale) / (cap - scale), 1.0)
+        return round(base_skew + (skew_at_cap - base_skew) * progress)
 
     def _tau_ns(self) -> int:
         soft = max(self.cfg.tau_soft_inventory, self.cfg.order_size)
@@ -152,31 +215,76 @@ class CampaignBacktester:
         return int(self.cfg.tau_max_sec * (ratio ** self.cfg.tau_power) * 1e9)
 
     def _active_orders(self) -> list[SimOrder]:
-        return [o for o in self.orders.values() if o.remaining > 1e-12]
+        return list(self.live_orders.values())
+
+    def _price_key(self, order: SimOrder) -> tuple[float, int]:
+        return (-order.price if order.side == "bid" else order.price, order.order_id)
+
+    def _reduce_live_order(self, order: SimOrder, quantity: float) -> None:
+        order.remaining -= quantity
+        self.live_quantity[order.side] -= quantity
+        if order.remaining <= 1e-12:
+            self.live_orders.pop(order.order_id)
+            prices = self.live_prices[order.side]
+            prices.pop(bisect_left(prices, self._price_key(order)))
+            self.live_quantity[order.side] -= order.remaining
+            if not prices:
+                self.live_quantity[order.side] = 0.0
 
     def _pending_exposure(self) -> tuple[float, float]:
         bids = sum(o.remaining for o in self._active_orders() if o.side == "bid")
         asks = sum(o.remaining for o in self._active_orders() if o.side == "ask")
         return bids, asks
 
-    def _can_add_pairs(self, count: int) -> bool:
+    def _inventory_size_scale(self) -> float:
+        multiplier = self.cfg.inventory_size_multiplier
+        if multiplier is None:
+            return 1.0
+        return multiplier * max(0.0, 1.0 - abs(self.inventory) / self.cfg.max_inventory)
+
+    def _size_scales(self) -> tuple[float, float]:
+        mode = self.cfg.size_mode
+        if mode is None:
+            scale = self._inventory_size_scale()
+            return scale, scale
+        if mode == "flat":
+            return 1.0, 1.0
+        adjustment = 0.1 * min(1.0, abs(self.inventory) / self.cfg.max_inventory)
+        if mode == "down":
+            return 1.0 - adjustment, 1.0 - adjustment
+        if mode == "up":
+            return 1.0 + adjustment, 1.0 + adjustment
+        if self.inventory > 0:
+            adjustment = -adjustment
+        return 1.0 + adjustment, 1.0 - adjustment
+
+    def _can_add_pairs(self, count: int, bid_qty: float, ask_qty: float) -> bool:
+        if min(bid_qty, ask_qty) <= 1e-12:
+            return False
         limit = self.cfg.max_live_orders
         if limit is not None and len(self._active_orders()) + 2 * count > limit:
             return False
         pending_bid, pending_ask = self._pending_exposure()
-        qty = count * self.cfg.order_size
         return (
-            self.inventory + pending_bid + qty <= self.cfg.max_inventory + 1e-12
-            and self.inventory - pending_ask - qty >= -self.cfg.max_inventory - 1e-12
+            self.inventory + pending_bid + bid_qty <= self.cfg.max_inventory + 1e-12
+            and self.inventory - pending_ask - ask_qty >= -self.cfg.max_inventory - 1e-12
         )
 
     def _quote_prices(self, best_bid: float, best_ask: float, offset: int) -> tuple[float, float] | None:
+        if self.cfg.avellaneda_stoikov is not None:
+            return self._as_quote_prices(best_bid, best_ask, offset)
+
         mid = (best_bid + best_ask) / 2.0
         vol = self._vol_buffer_ticks(mid)
         skew = self._inventory_skew_ticks()
         # Only move the side that would increase inventory farther away.
         bid_extra = skew if self.inventory > 0 else 0
         ask_extra = skew if self.inventory < 0 else 0
+        if self.cfg.minimum_base_spread_ticks:
+            spread_ticks = round((self._round_up(best_ask) - self._round_down(best_bid)) / self.cfg.tick_size)
+            padding = max(0, self.cfg.minimum_base_spread_ticks - spread_ticks)
+            bid_extra += padding // 2
+            ask_extra += padding - padding // 2
         bid = self._round_down(best_bid - (offset + vol + bid_extra) * self.cfg.tick_size)
         ask = self._round_up(best_ask + (offset + vol + ask_extra) * self.cfg.tick_size)
         # Post-only safety: do not cross the observed BBO.
@@ -188,25 +296,53 @@ class CampaignBacktester:
             return None
         return bid, ask
 
+    def _as_quote_prices(self, best_bid: float, best_ask: float, offset: int) -> tuple[float, float] | None:
+        config = self.cfg.avellaneda_stoikov
+        tick = self.cfg.tick_size
+        mid_ticks = (best_bid + best_ask) / (2 * tick)
+        inventory_q = self.inventory / self.cfg.order_size
+        risk = config.gamma * self.as_variance_per_second * config.horizon_seconds
+        reservation = mid_ticks - inventory_q * risk
+        half_spread = risk / 2 + math.log1p(config.gamma / config.kappa) / config.gamma
+
+        # Clamp the inner pair before applying layer offsets to keep prices distinct.
+        inner_bid = min(self._round_down((reservation - half_spread) * tick),
+                        self._round_down(best_ask - tick))
+        inner_ask = max(self._round_up((reservation + half_spread) * tick),
+                        self._round_up(best_bid + tick))
+        bid, ask = inner_bid - offset * tick, inner_ask + offset * tick
+        if bid <= 0 or ask <= bid:
+            return None
+        return bid, ask
+
     def _new_order(self, campaign_id: int, pair_id: int, side: str, price: float, ts_ns: int, qty: float, queue: float) -> int:
         order_id = self.next_order_id
         self.next_order_id += 1
-        self.orders[order_id] = SimOrder(order_id, campaign_id, pair_id, side, price, qty, ts_ns, queue)
+        order = SimOrder(order_id, campaign_id, pair_id, side, price, qty, ts_ns, queue)
+        self.orders[order_id] = order
+        if qty > 1e-12:
+            self.live_orders[order_id] = order
+            insort(self.live_prices[side], self._price_key(order))
+            self.live_quantity[side] += qty
         self.quotes_created += 1
         return order_id
 
-    def _create_pair(self, ts_ns: int, campaign_id: int, offset: int, prices: tuple[float, float]) -> int:
+    def _create_pair(self, ts_ns: int, campaign_id: int, offset: int, prices: tuple[float, float],
+                     bid_qty: float, ask_qty: float) -> int:
         pair_id = self.next_pair_id
         self.next_pair_id += 1
         bid, ask = prices
-        bid_id = self._new_order(campaign_id, pair_id, "bid", bid, ts_ns, self.cfg.order_size, 0.0)
-        ask_id = self._new_order(campaign_id, pair_id, "ask", ask, ts_ns, self.cfg.order_size, 0.0)
-        self.pairs[pair_id] = PairState(campaign_id, pair_id, offset, bid_id, ask_id)
+        bid_id = self._new_order(campaign_id, pair_id, "bid", bid, ts_ns, bid_qty, 0.0)
+        ask_id = self._new_order(campaign_id, pair_id, "ask", ask, ts_ns, ask_qty, 0.0)
+        self.pairs[pair_id] = PairState(campaign_id, pair_id, offset, bid_id, ask_id, bid_qty, ask_qty)
         return pair_id
 
     def _create_campaign(self, ts_ns: int, best_bid: float, best_ask: float) -> bool:
         offsets = self.cfg.layer_offsets_ticks
-        if not self._can_add_pairs(len(offsets)):
+        bid_scale, ask_scale = self._size_scales()
+        if min(self.layer_sizes) * min(bid_scale, ask_scale) <= 1e-12 or not self._can_add_pairs(
+            len(offsets), self.campaign_quantity * bid_scale, self.campaign_quantity * ask_scale,
+        ):
             self.rejected_campaigns += 1
             return False
         quotes = []
@@ -220,8 +356,8 @@ class CampaignBacktester:
         campaign_id = self.next_campaign_id
         self.next_campaign_id += 1
         pair_ids = [
-            self._create_pair(ts_ns, campaign_id, offset, prices)
-            for offset, prices in quotes
+            self._create_pair(ts_ns, campaign_id, offset, prices, qty * bid_scale, qty * ask_scale)
+            for (offset, prices), qty in zip(quotes, self.layer_sizes, strict=True)
         ]
         self.campaigns[campaign_id] = CampaignState(campaign_id, pair_ids)
         self.campaigns_created += 1
@@ -238,7 +374,8 @@ class CampaignBacktester:
             return
         remaining = []
         next_check = None
-        risk_blocked_at = len(self.cfg.layer_offsets_ticks) + 1
+        risk_blocked = set()
+        bid_scale, ask_scale = self._size_scales()
         for intent in self.pending:
             due_ns, action, pair_id = intent
             if due_ns > ts_ns:
@@ -246,10 +383,14 @@ class CampaignBacktester:
                 if next_check is None:
                     next_check = due_ns
                 continue
-            count = len(self.cfg.layer_offsets_ticks) if action == "campaign" else 1
-            if count >= risk_blocked_at or not self._can_add_pairs(count):
+            if action == "campaign":
+                capacity = len(self.layer_sizes), self.campaign_quantity * bid_scale, self.campaign_quantity * ask_scale
+            else:
+                assert pair_id is not None
+                capacity = 1, *self._replacement_sizes(self.pairs[pair_id], bid_scale)
+            if capacity in risk_blocked or not self._can_add_pairs(*capacity):
                 # Placements consume headroom. Try risk-blocked intents again after a fill.
-                risk_blocked_at = min(risk_blocked_at, count)
+                risk_blocked.add(capacity)
                 remaining.append(intent)
                 if action == "campaign":
                     self.rejected_campaigns += 1
@@ -268,15 +409,22 @@ class CampaignBacktester:
         self.pending = remaining
         self.next_pending_check_ns = next_check
 
+    def _replacement_sizes(self, pair: PairState, scale: float) -> tuple[float, float]:
+        if self.cfg.inventory_size_multiplier is None:
+            return pair.bid_quantity, pair.ask_quantity
+        qty = self.base_size_by_offset[pair.offset_ticks] * scale
+        return qty, qty
+
     def _replace_pair(self, ts_ns: int, pair_id: int, best_bid: float, best_ask: float) -> bool:
         pair = self.pairs[pair_id]
+        bid_qty, ask_qty = self._replacement_sizes(pair, self._inventory_size_scale())
         prices = self._quote_prices(best_bid, best_ask, pair.offset_ticks)
-        if prices is None or not self._can_add_pairs(1):
+        if prices is None or not self._can_add_pairs(1, bid_qty, ask_qty):
             self.rejected_pairs += 1
             return False
         current_pairs = self.campaigns[pair.campaign_id].pair_ids
         slot = current_pairs.index(pair_id)
-        current_pairs[slot] = self._create_pair(ts_ns, pair.campaign_id, pair.offset_ticks, prices)
+        current_pairs[slot] = self._create_pair(ts_ns, pair.campaign_id, pair.offset_ticks, prices, bid_qty, ask_qty)
         return True
 
     def _handle_fill(self, order: SimOrder, qty: float, ts_ns: int) -> None:
@@ -287,7 +435,7 @@ class CampaignBacktester:
         else:
             self.inventory -= qty
             self.cash += order.price * qty - fee
-        order.remaining -= qty
+        self._reduce_live_order(order, qty)
         self.fills.append(Fill(ts_ns, order.order_id, order.campaign_id, order.pair_id, order.side, order.price, qty, fee))
         pair = self.pairs[order.pair_id]
         self.filled_pair_ids.add(pair.pair_id)
@@ -308,10 +456,19 @@ class CampaignBacktester:
         action explicitly so reported inventory cannot silently exceed the
         configured hard limit.
         """
+        # Recompute exposure in order ID order near the cap to preserve the
+        # original floating-point decisions at the admission tolerance.
+        if self.inventory == 0:
+            return
+        side = "bid" if self.inventory > 0 else "ask"
+        if abs(self.inventory) + self.live_quantity[side] < self.cfg.max_inventory - 1e-7:
+            return
         if self.inventory > 0:
             pending_bid, _ = self._pending_exposure()
             allowed = max(0.0, self.cfg.max_inventory - self.inventory)
             excess = max(0.0, pending_bid - allowed)
+            if excess <= 1e-12:
+                return
             candidates = sorted(
                 (o for o in self._active_orders() if o.side == "bid"),
                 key=lambda o: o.price,
@@ -321,17 +478,17 @@ class CampaignBacktester:
             _, pending_ask = self._pending_exposure()
             allowed = max(0.0, self.cfg.max_inventory + self.inventory)
             excess = max(0.0, pending_ask - allowed)
+            if excess <= 1e-12:
+                return
             candidates = sorted(
                 (o for o in self._active_orders() if o.side == "ask"),
                 key=lambda o: o.price,
             )
-        else:
-            return
         for order in candidates:
             if excess <= 1e-12:
                 break
             canceled = min(order.remaining, excess)
-            order.remaining -= canceled
+            self._reduce_live_order(order, canceled)
             excess -= canceled
             self.risk_cancels += 1
 
@@ -339,14 +496,17 @@ class CampaignBacktester:
         if event.price is None or event.qty <= 0 or event.aggressor not in ("buy", "sell"):
             return
         remaining_trade = event.qty
-        for order in sorted(self._active_orders(), key=lambda x: x.order_id):
+        side = "bid" if event.aggressor == "sell" else "ask"
+        price_limit = -event.price if side == "bid" else event.price
+        prices = self.live_prices[side]
+        stop = bisect_right(prices, (price_limit, self.next_order_id))
+        # Preserve the existing simulator's order ID priority across prices.
+        candidates = sorted(order_id for _, order_id in prices[:stop])
+        for order_id in candidates:
             if remaining_trade <= 1e-12:
                 break
-            if order.remaining <= 1e-12:
-                continue
-            matches = ((order.side == "bid" and event.aggressor == "sell" and event.price <= order.price)
-                       or (order.side == "ask" and event.aggressor == "buy" and event.price >= order.price))
-            if not matches:
+            order = self.live_orders.get(order_id)
+            if order is None:
                 continue
             if order.queue_ahead > 0:
                 consumed = min(order.queue_ahead, remaining_trade)
@@ -360,14 +520,13 @@ class CampaignBacktester:
     def _detect_triggers(self, ts_ns: int) -> None:
         filled_pairs = [self.pairs[pair_id] for pair_id in sorted(self.filled_pair_ids)]
         self.filled_pair_ids.clear()
-        fully_filled = self.cfg.order_size - 1e-12
         for campaign_id in sorted({pair.campaign_id for pair in filled_pairs}):
             campaign = self.campaigns[campaign_id]
             if campaign.successor_scheduled:
                 continue
             pairs = [self.pairs[pair_id] for pair_id in campaign.pair_ids]
-            if all(pair.bid_filled >= fully_filled for pair in pairs) or all(
-                pair.ask_filled >= fully_filled for pair in pairs
+            if all(pair.bid_filled + 1e-12 >= pair.bid_quantity for pair in pairs) or all(
+                pair.ask_filled + 1e-12 >= pair.ask_quantity for pair in pairs
             ):
                 campaign.successor_scheduled = True
                 self.campaign_triggers += 1
@@ -375,7 +534,7 @@ class CampaignBacktester:
         for pair in filled_pairs:
             if pair.replacement_scheduled:
                 continue
-            if pair.bid_filled >= fully_filled and pair.ask_filled >= fully_filled:
+            if pair.complete():
                 pair.replacement_scheduled = True
                 self._schedule(ts_ns, "replacement", pair.pair_id)
 
