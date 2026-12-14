@@ -794,15 +794,10 @@ impl StockMm {
                 return;
             }
         }
-        let target = basis
-            * (Decimal::ONE
-                + direction * Decimal::from(config.take_profit_ticks)
-                    / Decimal::from(REFERENCE_PRICE));
         let price = match (closing, side) {
             (true, Side::Ask) => touch - market.tick,
             (true, Side::Bid) => touch + market.tick,
-            (false, Side::Ask) => Self::round_up(target.max(quote.ask), market.price_decimals),
-            (false, Side::Bid) => Self::round_down(target.min(quote.bid), market.price_decimals),
+            (false, _) => market.passive_take_profit(basis, side, config.take_profit_ticks, quote),
         };
         if let Some(exit) = exit {
             if !quantity_matches(exit.quantity - exit.reported_filled, size) {
@@ -875,6 +870,17 @@ impl StockMm {
         exposure + pending + size <= cap
     }
 
+    fn has_dynamic_entry_at(&self, side: Side, price: Decimal) -> bool {
+        let entry_slots = match side {
+            Side::Bid => &self.dynamic.slots[..3],
+            Side::Ask => &self.dynamic.slots[3..],
+        };
+        entry_slots.iter().flatten().any(|&pair_id| {
+            self.dynamic_order(pair_id, side)
+                .is_some_and(|order| order.limit_price == price)
+        })
+    }
+
     async fn dynamic_quote(
         &mut self,
         now: u64,
@@ -909,7 +915,7 @@ impl StockMm {
                     Self::round_up(reference * (Decimal::ONE + spread), market.price_decimals);
                 (Side::Ask, price, price > quote.ask_limit)
             };
-            if !safe || price <= Decimal::ZERO {
+            if !safe || price <= Decimal::ZERO || self.has_dynamic_entry_at(side, price) {
                 continue;
             }
             let size = Self::round_down(config.entry_notional / price, market.size_decimals);
@@ -1033,6 +1039,24 @@ impl MarketSize {
     fn valid(self, quantity: Decimal, price: Decimal) -> bool {
         quantity >= self.min_base && price > Decimal::ZERO && quantity * price >= self.min_quote
     }
+
+    fn passive_take_profit(
+        self,
+        entry_vwap: Decimal,
+        side: Side,
+        ticks: u32,
+        quote: Quote,
+    ) -> Decimal {
+        let distance = self.tick * Decimal::from(ticks);
+        match side {
+            Side::Ask => {
+                StockMm::round_up((entry_vwap + distance).max(quote.ask), self.price_decimals)
+            },
+            Side::Bid => {
+                StockMm::round_down((entry_vwap - distance).min(quote.bid), self.price_decimals)
+            },
+        }
+    }
 }
 
 struct Placement {
@@ -1055,6 +1079,39 @@ fn crosses(side: Side, price: Decimal, opposite_price: Decimal) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn take_profit_uses_fixed_ticks_and_stays_passive() {
+        let market = MarketSize {
+            price_decimals: 0,
+            size_decimals: 6,
+            min_quote: Decimal::TEN,
+            min_base: Decimal::new(2, 4),
+            tick: Decimal::ONE,
+        };
+        let quote = Quote {
+            time: 0,
+            bid: Decimal::from(26_299),
+            ask: Decimal::from(26_301),
+            bid_limit: Decimal::from(26_299),
+            ask_limit: Decimal::from(26_301),
+        };
+        for (basis, side, expected) in [
+            (26_301, Side::Ask, 26_303),
+            (26_299, Side::Bid, 26_297),
+            (26_297, Side::Ask, 26_301),
+            (26_303, Side::Bid, 26_299),
+        ] {
+            assert_eq!(
+                market.passive_take_profit(Decimal::from(basis), side, 2, quote),
+                Decimal::from(expected)
+            );
+        }
+        assert_eq!(
+            market.passive_take_profit(Decimal::new(263_011, 1), Side::Ask, 2, quote),
+            Decimal::from(26_304)
+        );
+    }
 
     #[test]
     fn reserves_eight_requests_and_enforces_rolling_deadline() {
@@ -1147,7 +1204,11 @@ mod tests {
         })
         .unwrap();
         mm.dynamic_order_seen(1, false);
+        let price = Decimal::from(26_100);
         assert!(mm.dynamic_order(1, Side::Bid).is_some());
+        assert!(mm.has_dynamic_entry_at(Side::Bid, price));
+        assert!(!mm.has_dynamic_entry_at(Side::Bid, price - Decimal::ONE));
+        assert!(!mm.has_dynamic_entry_at(Side::Ask, price));
         assert!(mm.dynamic.pending_cancels.contains_key(&1));
         mm.record(AccountEvent::OrderUpdated {
             client_id: 1,
@@ -1159,6 +1220,7 @@ mod tests {
         .unwrap();
         mm.dynamic_order_seen(1, false);
         assert!(mm.dynamic_order(1, Side::Bid).is_none());
+        assert!(!mm.has_dynamic_entry_at(Side::Bid, price));
         assert!(mm.dynamic.pending_cancels.is_empty());
     }
 }

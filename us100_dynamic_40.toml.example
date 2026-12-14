@@ -8,8 +8,8 @@ run_seconds = 0
 
 [dynamic]
 request_limit_per_min = 40
-entry_notional = "20"
-natr_multipliers = ["0.25", "0.5", "1.0"]
+entry_notional = "40"
+natr_multipliers = ["0.125", "0.25", "0.5"]
 max_inventory_q = 100
 entry_refresh_sec = 20
 take_profit_ticks = 2
