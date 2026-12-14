@@ -209,6 +209,7 @@ pub enum AccountEvent {
         timestamp_us: u64,
     },
     OrderPlanned(OrderAttempt),
+    DynamicMarketOrderPlanned(OrderAttempt),
     OrderUpdated {
         client_id: ClientOrderId,
         exchange_id: String,
@@ -217,6 +218,13 @@ pub enum AccountEvent {
         timestamp_us: u64,
     },
     Fill(Fill),
+    DynamicStop {
+        pair_id: PairId,
+        retry_after_us: u64,
+    },
+    DynamicRecoveryComplete {
+        pair_id: PairId,
+    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -228,4 +236,7 @@ pub struct Engine {
     pub fills: BTreeMap<String, Fill>,
     pub pending_fills: BTreeMap<String, Fill>,
     pub baseline_positions: BTreeMap<String, Decimal>,
+    pub dynamic_stops: BTreeMap<PairId, u64>,
+    pub dynamic_recovered_through: PairId,
+    pub dynamic_market_orders: std::collections::BTreeSet<ClientOrderId>,
 }

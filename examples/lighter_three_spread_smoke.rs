@@ -210,6 +210,7 @@ async fn run_ws_smoke(instrument: &str, private_streams: bool) -> InfraResult<()
         health_interval_sec: 1,
         reconcile_interval_sec: 30,
         run_seconds: 0,
+        dynamic: None,
     })
     .map_err(InfraError::Msg)?;
     let mut builder = EnvBuilder::new()

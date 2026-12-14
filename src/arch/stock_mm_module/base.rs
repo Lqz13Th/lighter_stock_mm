@@ -7,7 +7,11 @@ use extrema_infra::{arch::market_assets::api_data::utils_data::InstrumentInfo, p
 use perp_dex::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use super::{persistence::Journal, state::Engine};
+use super::{
+    dynamic::{DynamicConfig, DynamicState},
+    persistence::Journal,
+    state::Engine,
+};
 use extrema_infra::arch::market_assets::api_general::{
     CancelOrderParams, OrderParams, get_micros_timestamp,
 };
@@ -28,6 +32,7 @@ pub struct Config {
     pub health_interval_sec: u64,
     pub reconcile_interval_sec: u64,
     pub run_seconds: u64,
+    pub dynamic: Option<DynamicConfig>,
 }
 
 impl Default for Config {
@@ -41,6 +46,7 @@ impl Default for Config {
             health_interval_sec: 5,
             reconcile_interval_sec: 30,
             run_seconds: 0,
+            dynamic: None,
         }
     }
 }
@@ -63,6 +69,7 @@ pub struct StockMm {
     pub round_closing: bool,
     pub round_pause_until_us: Option<u64>,
     pub quote_retry_after_us: Option<u64>,
+    pub(super) dynamic: DynamicState,
 }
 
 #[derive(Debug, Clone)]
@@ -80,8 +87,12 @@ fn default_quote_spreads_ticks() -> Vec<u32> {
 
 impl StockMm {
     pub fn new(config: Config) -> Result<Self, String> {
+        if let Some(dynamic) = &config.dynamic {
+            dynamic.validate(&config)?;
+        }
         let mut journal = Journal::open(&config.journal_path).map_err(|e| e.to_string())?;
         let engine = journal.replay()?;
+        let dynamic = DynamicState::restore(&engine, config.dynamic.is_some())?;
         Ok(Self {
             config,
             engine,
@@ -89,7 +100,7 @@ impl StockMm {
             command_registry: std::sync::Arc::new(CommandRegistry::default()),
             cli: LighterCli::default(),
             stale: true,
-            keepalive: [10, 11, 12, 13]
+            keepalive: [10, 11, 12, 13, 14]
                 .into_iter()
                 .map(|id| (id, lighter_keepalive()))
                 .collect(),
@@ -102,6 +113,7 @@ impl StockMm {
             round_closing: false,
             round_pause_until_us: None,
             quote_retry_after_us: None,
+            dynamic,
         })
     }
 
@@ -251,10 +263,15 @@ impl StockMm {
     }
 
     pub(crate) fn active_attempts(&self, pair_id: u64) -> Vec<OrderAttempt> {
-        self.engine
-            .orders
-            .values()
-            .filter(|order| order.pair_id == pair_id && !order.phase.terminal())
+        let Some(pair) = self.engine.pairs.get(&pair_id) else {
+            return Vec::new();
+        };
+        pair.bid
+            .attempts
+            .iter()
+            .chain(&pair.ask.attempts)
+            .filter_map(|id| self.engine.orders.get(id))
+            .filter(|order| !order.phase.terminal())
             .cloned()
             .collect()
     }
@@ -665,7 +682,7 @@ impl StockMm {
         self.check_zero_fee_tier().await;
         let instruments = self.config.instruments.clone();
         let mut positions = std::collections::BTreeMap::new();
-        let mut okay = true;
+        let mut okay = self.reconcile_dynamic_orders().await;
         for inst in &instruments {
             match self.cli.get_open_orders(inst, None).await {
                 Ok(open) => {
@@ -800,6 +817,12 @@ impl StockMm {
         self.private_ready = okay
             && self.zero_fee_ready
             && self.positions_reconcile()
+            && (self.config.dynamic.is_none()
+                || self
+                    .engine
+                    .baseline_positions
+                    .values()
+                    .all(|size| size.is_zero()))
             && self.engine.reconciliation_complete();
         self.stale = !self.private_ready;
         if !self.private_ready {
@@ -817,8 +840,10 @@ impl StockMm {
     pub(crate) async fn check_zero_fee_tier(&mut self) {
         match self.cli.get_account_limits().await {
             Ok(limits) => {
-                self.zero_fee_ready =
-                    limits.current_maker_fee_tick == 0 && limits.current_taker_fee_tick == 0;
+                self.zero_fee_ready = limits.current_maker_fee_tick == 0
+                    && limits.current_taker_fee_tick == 0
+                    && (self.config.dynamic.is_none()
+                        || limits.user_tier.eq_ignore_ascii_case("standard"));
                 if self.zero_fee_ready {
                     info!(tier = %limits.user_tier, "Lighter account reports zero maker and taker fees");
                 } else {

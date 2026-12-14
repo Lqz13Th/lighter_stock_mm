@@ -76,7 +76,7 @@ impl Engine {
                     },
                 );
             },
-            AccountEvent::OrderPlanned(order) => {
+            AccountEvent::OrderPlanned(order) | AccountEvent::DynamicMarketOrderPlanned(order) => {
                 if order.client_id == 0
                     || order.client_id >= (1u64 << 48)
                     || self.orders.contains_key(&order.client_id)
@@ -113,6 +113,9 @@ impl Engine {
                 }
                 pair.leg_mut(order.side).attempts.push(order.client_id);
                 self.orders.insert(order.client_id, order.clone());
+                if matches!(event, AccountEvent::DynamicMarketOrderPlanned(_)) {
+                    self.dynamic_market_orders.insert(order.client_id);
+                }
             },
             AccountEvent::OrderUpdated {
                 client_id,
@@ -166,6 +169,23 @@ impl Engine {
                     self.pending_fills.insert(key.clone(), fill.clone());
                 }
                 self.fills.insert(key, fill.clone());
+            },
+            AccountEvent::DynamicStop {
+                pair_id,
+                retry_after_us,
+            } => {
+                if !self.pairs.contains_key(pair_id) {
+                    return Err("unknown dynamic executor".into());
+                }
+                self.dynamic_stops
+                    .entry(*pair_id)
+                    .or_insert(*retry_after_us);
+            },
+            AccountEvent::DynamicRecoveryComplete { pair_id } => {
+                if !self.pairs.contains_key(pair_id) || *pair_id < self.dynamic_recovered_through {
+                    return Err("invalid dynamic recovery marker".into());
+                }
+                self.dynamic_recovered_through = *pair_id;
             },
         }
         Ok(())
@@ -250,16 +270,30 @@ impl Engine {
     }
 
     pub fn reconciliation_complete(&self) -> bool {
-        self.pending_fills.is_empty()
-            && self.orders.values().all(|order| {
-                let applied: Decimal = self
-                    .fills
-                    .values()
-                    .filter(|fill| fill.client_id == Some(order.client_id))
-                    .map(|fill| fill.quantity)
-                    .sum();
-                quantity_matches(applied, order.reported_filled)
-            })
+        if !self.pending_fills.is_empty() {
+            return false;
+        }
+        let mut applied = std::collections::HashMap::new();
+        let by_exchange: std::collections::HashMap<_, _> = self
+            .orders
+            .values()
+            .filter_map(|order| order.exchange_id.as_deref().map(|id| (id, order.client_id)))
+            .collect();
+        for fill in self.fills.values() {
+            let id = fill
+                .client_id
+                .filter(|id| self.orders.contains_key(id))
+                .or_else(|| by_exchange.get(fill.exchange_order_id.as_str()).copied());
+            if let Some(id) = id {
+                *applied.entry(id).or_insert(Decimal::ZERO) += fill.quantity;
+            }
+        }
+        self.orders.values().all(|order| {
+            quantity_matches(
+                applied.get(&order.client_id).copied().unwrap_or_default(),
+                order.reported_filled,
+            )
+        })
     }
 
     /// Returns true when a quote pair has a terminal canceled/rejected leg,

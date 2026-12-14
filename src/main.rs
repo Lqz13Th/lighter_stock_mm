@@ -12,11 +12,13 @@ async fn main() -> InfraResult<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
-    let path = if Path::new("strategy_config.toml").exists() {
-        "strategy_config.toml"
-    } else {
-        "strategy_config.toml.example"
-    };
+    let path = std::env::args_os().nth(1).unwrap_or_else(|| {
+        if Path::new("strategy_config.toml").exists() {
+            "strategy_config.toml".into()
+        } else {
+            "strategy_config.toml.example".into()
+        }
+    });
     let strategy = StockMm::from_file(path).map_err(InfraError::Msg)?;
     let cfg = strategy.config.clone();
     let mut builder = EnvBuilder::new()
@@ -28,6 +30,21 @@ async fn main() -> InfraResult<()> {
             chunk: 1,
             task_base_id: Some(10),
         });
+    if cfg.dynamic.is_some() {
+        builder = builder
+            .with_task(WsTaskInfo {
+                market: LIGHTER,
+                ws_channel: WsChannel::Trades(None),
+                filter_channels: false,
+                chunk: 1,
+                task_base_id: Some(14),
+            })
+            .with_task(AltTaskInfo {
+                alt_task_type: AltTaskType::TimeScheduler(Duration::from_secs(1)),
+                chunk: 1,
+                task_base_id: Some(22),
+            });
+    }
     if cfg.private_streams {
         builder = builder
             .with_task(WsTaskInfo {
