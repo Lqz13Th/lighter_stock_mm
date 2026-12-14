@@ -45,6 +45,27 @@ Credentials are environment variables and should never be placed in the
 strategy config or journal. `live_order_submission` defaults to false; enable
 it only after reviewing the timeout and close behavior.
 
+## US100 Dynamic
+
+Run `cargo run -- us100_dynamic_40.toml.example` to connect to the public
+streams with the 40/min replay configuration. The separate journal keeps these
+executors isolated from the fixed-spread controller's state. Copy the example
+before enabling private streams or live submission. The mode expects zero
+starting US100 inventory and a zero-fee Lighter Standard account.
+
+Public trades form 3-minute candles. The first quote needs at least 50
+completed bars. Existing positions can still be managed during warm-up.
+The strategy keeps orders in the exposure calculation until private order
+data confirms they are terminal.
+
+One rolling allowance covers both creates and cancels at a maximum of 40
+order requests per minute. Fresh entries and routine refreshes leave eight
+requests available to risk cancels and exits. A terminal under-minimum
+residual stops fresh quoting, cancels the strategy's outstanding orders,
+then reduces the reconciled US100 net position with a reduce-only IOC. If
+an order submission's outcome is unknown, new submissions wait for exchange
+reconciliation.
+
 ## Important recovery limit
 
 perp_dex::LighterCli::get_fills currently returns only the newest 100 fills.

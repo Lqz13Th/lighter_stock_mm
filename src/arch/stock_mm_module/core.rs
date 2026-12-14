@@ -7,7 +7,7 @@ use tracing::{info, warn};
 
 use super::{
     base::{StockMm, decimal},
-    state::{AccountEvent, BookKind, BookLevel, Fill, MarketEvent, OrderPhase, Side},
+    state::{AccountEvent, BookKind, BookLevel, Fill, MarketEvent, Side},
 };
 
 impl Strategy for StockMm {
@@ -45,7 +45,9 @@ impl Strategy for StockMm {
             if self.cli.auth.is_some() {
                 self.check_zero_fee_tier().await;
                 self.reconcile_private_state().await;
-                self.rebuild_quote_layers(Self::PAIR_TIMEOUT_US, get_micros_timestamp());
+                if self.config.dynamic.is_none() {
+                    self.rebuild_quote_layers(Self::PAIR_TIMEOUT_US, get_micros_timestamp());
+                }
             } else {
                 warn!("private API authentication unavailable; account is not execution-ready");
             }
@@ -69,6 +71,7 @@ impl CommandEmitter for StockMm {
 
 impl EventHandler for StockMm {
     async fn on_ws_event(&mut self, msg: InfraMsg<WsTaskInfo>) {
+        self.dynamic_stream_reset(msg.task_id);
         let channel = &msg.data.ws_channel;
         let connect = if matches!(
             channel,
@@ -171,11 +174,28 @@ impl EventHandler for StockMm {
                 .iter()
                 .any(|inst| !self.engine.books.contains_key(inst));
         self.keepalive_frame(10).await;
-        self.quote_missing_layers().await;
+        if self.config.dynamic.is_some() {
+            self.dynamic_book(get_micros_timestamp()).await;
+        } else {
+            self.quote_missing_layers().await;
+        }
+    }
+
+    async fn on_trade(&mut self, msg: InfraMsg<Vec<WsTrade>>) {
+        let now = get_micros_timestamp();
+        let mut trades: Vec<_> = msg.data.iter().collect();
+        trades.sort_unstable_by_key(|trade| trade.trade_id);
+        for trade in trades {
+            self.dynamic_trade(trade, now);
+        }
+        self.keepalive_frame(msg.task_id).await;
     }
 
     async fn on_acc_order(&mut self, msg: InfraMsg<Vec<WsAccOrder>>) {
         for order in msg.data.iter() {
+            if self.config.dynamic.is_some() && !self.config.instruments.contains(&order.inst) {
+                continue;
+            }
             let Some(id) = order
                 .cli_order_id
                 .as_deref()
@@ -183,14 +203,21 @@ impl EventHandler for StockMm {
             else {
                 continue;
             };
-            let phase = match order.status {
-                OrderStatus::Live => OrderPhase::Live,
-                OrderStatus::PartiallyFilled => OrderPhase::Partial,
-                OrderStatus::Filled => OrderPhase::Filled,
-                OrderStatus::Canceled | OrderStatus::Expired => OrderPhase::Canceled,
-                OrderStatus::Rejected => OrderPhase::Rejected,
-                _ => OrderPhase::Unknown,
-            };
+            if self.config.dynamic.is_some() && !self.engine.orders.contains_key(&id) {
+                if matches!(
+                    order.status,
+                    OrderStatus::Live | OrderStatus::PartiallyFilled
+                ) {
+                    self.private_ready = false;
+                    warn!(client_id = id, "untracked live US100 order");
+                }
+                continue;
+            }
+            if self.config.dynamic.is_some() && order.order_id.as_deref().is_none_or(str::is_empty)
+            {
+                continue;
+            }
+            let phase = Self::dynamic_phase(order.status.clone());
             if let Err(error) = self.record(AccountEvent::OrderUpdated {
                 client_id: id,
                 exchange_id: order.order_id.clone().unwrap_or_default(),
@@ -199,11 +226,20 @@ impl EventHandler for StockMm {
                 timestamp_us: order.timestamp,
             }) {
                 warn!(?error, client_id = id, "order reconciliation rejected");
+                if self.config.dynamic.is_some() {
+                    self.private_ready = false;
+                }
+            } else if self.config.dynamic.is_some() {
+                self.dynamic_order_seen(id, false);
             }
         }
-        self.recover_canceled_round().await;
+        if self.config.dynamic.is_none() {
+            self.recover_canceled_round().await;
+        }
         self.keepalive_frame(11).await;
-        self.finish_completed_layers().await;
+        if self.config.dynamic.is_none() {
+            self.finish_completed_layers().await;
+        }
     }
 
     async fn on_acc_pos(&mut self, msg: InfraMsg<Vec<WsAccPosition>>) {
@@ -239,6 +275,9 @@ impl EventHandler for StockMm {
                 continue;
             };
             for fill in frame.into_fills(account) {
+                if self.config.dynamic.is_some() && !self.config.instruments.contains(&fill.inst) {
+                    continue;
+                }
                 let side = if fill.side == OrderSide::BUY {
                     Side::Bid
                 } else {
@@ -258,26 +297,41 @@ impl EventHandler for StockMm {
                 });
                 if let Err(error) = self.record(event) {
                     warn!(?error, "fill rejected");
+                    if self.config.dynamic.is_some() {
+                        self.private_ready = false;
+                    }
                 }
             }
         }
-        self.recover_canceled_round().await;
+        if self.config.dynamic.is_none() {
+            self.recover_canceled_round().await;
+        }
         self.keepalive_frame(msg.task_id).await;
-        self.finish_completed_layers().await;
+        if self.config.dynamic.is_none() {
+            self.finish_completed_layers().await;
+        }
     }
 
     async fn on_schedule(&mut self, msg: InfraMsg<AltScheduleEvent>) {
         match msg.task_id {
             20 => {
                 info!(task_id = msg.task_id, metadata_ready = self.metadata_ready, private_ready = self.private_ready, zero_fee_ready = self.zero_fee_ready, metrics = ?self.engine.metrics(), "stock-perp skeleton health tick");
-                for id in [10, 11, 12, 13] {
+                for id in [10, 11, 12, 13, 14] {
                     self.keepalive_frame(id).await;
                 }
                 // Run timeout recovery from the fast health scheduler too.
                 // This prevents an expired round from waiting on a delayed
                 // reconciliation callback before its exposure is closed.
-                self.manage_quote_timeouts().await;
+                if self.config.dynamic.is_none() {
+                    self.manage_quote_timeouts().await;
+                }
             },
+            21 if self.config.dynamic.is_some() => {
+                if self.config.private_streams {
+                    self.reconcile_private_state().await;
+                }
+            },
+            22 if self.config.dynamic.is_some() => self.dynamic_tick(get_micros_timestamp()).await,
             21 if self.config.private_streams => {
                 self.reconcile_private_state().await;
                 self.recover_canceled_round().await;
@@ -296,6 +350,11 @@ impl EventHandler for StockMm {
     }
     async fn on_lagged(&mut self, key: TaskKey, skipped: u64) {
         self.stale = true;
+        if self.config.dynamic.is_some() {
+            self.dynamic_stream_reset(10);
+            self.dynamic_stream_reset(11);
+            self.dynamic_stream_reset(14);
+        }
         warn!(
             ?key,
             skipped, "stream lagged; suppressing strategy decisions"
