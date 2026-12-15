@@ -10,7 +10,9 @@ use tracing::{info, warn};
 
 use super::{
     base::{Config, StockMm, decimal},
-    state::{AccountEvent, Engine, OrderAttempt, OrderPair, OrderPhase, Side, quantity_matches},
+    state::{
+        AccountEvent, Engine, Leg, OrderAttempt, OrderPair, OrderPhase, Side, quantity_matches,
+    },
 };
 
 const MARKET: &str = "@181";
@@ -794,17 +796,19 @@ impl StockMm {
                 return;
             }
         }
-        let price = match (closing, side) {
-            (true, Side::Ask) => touch - market.tick,
-            (true, Side::Bid) => touch + market.tick,
-            (false, _) => market.passive_take_profit(basis, side, config.take_profit_ticks, quote),
-        };
         if let Some(exit) = exit {
             if !quantity_matches(exit.quantity - exit.reported_filled, size) {
                 self.dynamic_cancel(&exit, Action::Cancel).await;
             }
             return;
         }
+        let Some(price) = (match (closing, side) {
+            (true, Side::Ask) => Some(touch - market.tick),
+            (true, Side::Bid) => Some(touch + market.tick),
+            (false, _) => market.strict_take_profit(origin, side, config.take_profit_ticks, quote),
+        }) else {
+            return;
+        };
         if !market.valid(size, price) {
             if closing {
                 self.dynamic_start_recovery(now, pair_id);
@@ -1040,20 +1044,29 @@ impl MarketSize {
         quantity >= self.min_base && price > Decimal::ZERO && quantity * price >= self.min_quote
     }
 
-    fn passive_take_profit(
+    fn strict_take_profit(
         self,
-        entry_vwap: Decimal,
+        entry: &Leg,
         side: Side,
         ticks: u32,
         quote: Quote,
-    ) -> Decimal {
+    ) -> Option<Decimal> {
+        // Restore exchange precision before dividing. Feed-derived decimals can otherwise
+        // move an exact integer target across the outward rounding boundary.
+        let quantity = entry.filled.round_dp(self.size_decimals);
+        let notional = entry
+            .notional
+            .round_dp(self.size_decimals + self.price_decimals);
+        let entry_vwap = notional.checked_div(quantity)?;
         let distance = self.tick * Decimal::from(ticks);
         match side {
             Side::Ask => {
-                StockMm::round_up((entry_vwap + distance).max(quote.ask), self.price_decimals)
+                let price = StockMm::round_up(entry_vwap + distance, self.price_decimals);
+                (price > quote.bid).then_some(price)
             },
             Side::Bid => {
-                StockMm::round_down((entry_vwap - distance).min(quote.bid), self.price_decimals)
+                let price = StockMm::round_down(entry_vwap - distance, self.price_decimals);
+                (price < quote.ask).then_some(price)
             },
         }
     }
@@ -1081,7 +1094,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn take_profit_uses_fixed_ticks_and_stays_passive() {
+    fn strict_take_profit_waits_or_posts_the_original_target() {
         let market = MarketSize {
             price_decimals: 0,
             size_decimals: 6,
@@ -1089,27 +1102,53 @@ mod tests {
             min_base: Decimal::new(2, 4),
             tick: Decimal::ONE,
         };
-        let quote = Quote {
+        let quote = |bid, ask| Quote {
             time: 0,
-            bid: Decimal::from(26_299),
-            ask: Decimal::from(26_301),
-            bid_limit: Decimal::from(26_299),
-            ask_limit: Decimal::from(26_301),
+            bid: Decimal::from(bid),
+            ask: Decimal::from(ask),
+            bid_limit: Decimal::from(bid),
+            ask_limit: Decimal::from(ask),
         };
-        for (basis, side, expected) in [
-            (26_301, Side::Ask, 26_303),
-            (26_299, Side::Bid, 26_297),
-            (26_297, Side::Ask, 26_301),
-            (26_303, Side::Bid, 26_299),
+        let entry = |price: Decimal, quantity: Decimal| Leg {
+            filled: quantity,
+            notional: price * quantity,
+            ..Leg::default()
+        };
+        let qty = Decimal::new(761, 6);
+        for (basis, side, bid, ask, expected) in [
+            (26_301, Side::Ask, 26_302, 26_305, Some(26_303)),
+            (26_301, Side::Ask, 26_303, 26_305, None),
+            (26_299, Side::Bid, 26_294, 26_298, Some(26_297)),
+            (26_299, Side::Bid, 26_294, 26_297, None),
         ] {
             assert_eq!(
-                market.passive_take_profit(Decimal::from(basis), side, 2, quote),
-                Decimal::from(expected)
+                market.strict_take_profit(
+                    &entry(Decimal::from(basis), qty),
+                    side,
+                    2,
+                    quote(bid, ask)
+                ),
+                expected.map(Decimal::from)
             );
         }
         assert_eq!(
-            market.passive_take_profit(Decimal::new(263_011, 1), Side::Ask, 2, quote),
-            Decimal::from(26_304)
+            market.strict_take_profit(
+                &entry(Decimal::new(263_011, 1), qty),
+                Side::Ask,
+                2,
+                quote(26_299, 26_301)
+            ),
+            Some(Decimal::from(26_304))
+        );
+        let captured_qty = "0.0007609999999999999577282583".parse().unwrap();
+        assert_eq!(
+            market.strict_take_profit(
+                &entry(Decimal::from(26_262), captured_qty),
+                Side::Ask,
+                2,
+                quote(26_260, 26_264)
+            ),
+            Some(Decimal::from(26_264))
         );
     }
 

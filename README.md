@@ -56,8 +56,9 @@ starting US100 inventory and a zero-fee Lighter Standard account.
 The example uses $40 per entry with three levels per side at
 0.125, 0.25, and 0.5 times NATR. A working entry already at the rounded
 price takes priority over a new entry on the same side. The take-profit
-target is two market ticks from entry VWAP, with the posted price kept
-at the same-side BBO or farther out. The stop setting is 60 ticks and
+target is two market ticks from entry VWAP, rounded outward to the market
+tick. The strategy waits to post that exact limit when it would take
+liquidity. The stop setting is 60 ticks and
 the executor times out five minutes after creation.
 
 Public trades form 3-minute candles. The first quote needs at least 50
