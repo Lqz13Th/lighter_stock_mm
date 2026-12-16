@@ -61,9 +61,9 @@ tick. The strategy waits to post that exact limit when it would take
 liquidity. The stop setting is 60 ticks and
 the executor times out five minutes after creation.
 
-Entry admission and resting-entry cancellation share a three-tick distance
-buffer plus adverse Lighter BBO movement, measured over a 400 ms lookback
-and projected over 330.332 ms.
+Entry admission and resting-entry cancellation share a one-tick distance
+buffer plus adverse Lighter BBO movement, measured over a 50 ms lookback
+and projected over 100 ms.
 
 Public trades form 3-minute candles. The first quote needs at least 50
 completed bars. Existing positions can still be managed during warm-up.
