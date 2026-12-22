@@ -53,17 +53,18 @@ executors isolated from the fixed-spread controller's state. Copy the example
 before enabling private streams or live submission. The mode expects zero
 starting US100 inventory and a zero-fee Lighter Standard account.
 
-The example uses $40 per entry with three levels per side at
-0.125, 0.25, and 0.5 times NATR. A working entry already at the rounded
+The example uses $20 per entry with three levels per side at
+0.1875, 0.375, and 0.75 times NATR. The refresh timer for unfilled entries is
+40 seconds. A working entry already at the rounded
 price takes priority over a new entry on the same side. The take-profit
 target is two market ticks from entry VWAP, rounded outward to the market
 tick. The strategy waits to post that exact limit when it would take
 liquidity. The stop setting is 60 ticks and
 the executor times out five minutes after creation.
 
-Entry admission and resting-entry cancellation share a one-tick distance
-buffer plus adverse Lighter BBO movement, measured over a 50 ms lookback
-and projected over 100 ms.
+Entry admission and resting-entry cancellation share a two-tick distance
+buffer plus adverse Lighter BBO movement, measured over a 200 ms lookback
+and projected over 330.332 ms.
 
 Public trades form 3-minute candles. The first quote needs at least 50
 completed bars. Existing positions can still be managed during warm-up.
