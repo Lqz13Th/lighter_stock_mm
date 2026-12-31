@@ -192,6 +192,7 @@ impl EventHandler for StockMm {
     }
 
     async fn on_acc_order(&mut self, msg: InfraMsg<Vec<WsAccOrder>>) {
+        let mut execution_reported = false;
         for order in msg.data.iter() {
             if self.config.dynamic.is_some() && !self.config.instruments.contains(&order.inst) {
                 continue;
@@ -230,11 +231,15 @@ impl EventHandler for StockMm {
                     self.private_ready = false;
                 }
             } else if self.config.dynamic.is_some() {
+                execution_reported |= order.filled_size > 0.0;
                 self.dynamic_order_seen(id, false);
             }
         }
         if self.config.dynamic.is_none() {
             self.recover_canceled_round().await;
+        }
+        if execution_reported {
+            self.dynamic_fill_tick(get_micros_timestamp()).await;
         }
         self.keepalive_frame(11).await;
         if self.config.dynamic.is_none() {
@@ -270,6 +275,7 @@ impl EventHandler for StockMm {
             return;
         }
         let account = self.cli.auth.as_ref().map_or(0, |a| a.account_index);
+        let fills_before = self.engine.fills.len();
         for raw in msg.data.iter() {
             let Ok(frame) = serde_json::from_str::<WsAccountTradesLighter>(&raw.raw_json) else {
                 continue;
@@ -305,6 +311,8 @@ impl EventHandler for StockMm {
         }
         if self.config.dynamic.is_none() {
             self.recover_canceled_round().await;
+        } else if self.engine.fills.len() > fills_before {
+            self.dynamic_fill_tick(get_micros_timestamp()).await;
         }
         self.keepalive_frame(msg.task_id).await;
         if self.config.dynamic.is_none() {
