@@ -124,16 +124,7 @@ impl StockMm {
     }
 
     pub fn record(&mut self, event: super::state::AccountEvent) -> Result<(), String> {
-        let mut candidate = self.engine.clone();
-        candidate.apply(&event)?;
-        // WS snapshots and REST reconciliation intentionally repeat events.
-        // Do not grow the journal when the normalized state did not change.
-        if candidate == self.engine {
-            return Ok(());
-        }
-        self.journal.append(&event)?;
-        self.engine = candidate;
-        Ok(())
+        self.engine.record_with(&event, |e| self.journal.append(e))
     }
 
     /// Persist a new logical pair and return its stable ID.
@@ -679,6 +670,7 @@ impl StockMm {
     }
 
     pub(crate) async fn reconcile_private_state(&mut self) {
+        let started = std::time::Instant::now();
         self.check_zero_fee_tier().await;
         let instruments = self.config.instruments.clone();
         let mut positions = std::collections::BTreeMap::new();
@@ -824,6 +816,11 @@ impl StockMm {
                     .values()
                     .all(|size| size.is_zero()))
             && self.engine.reconciliation_complete();
+        info!(
+            elapsed_us = started.elapsed().as_micros() as u64,
+            ready = self.private_ready,
+            "private reconciliation timing"
+        );
         self.stale = !self.private_ready;
         if !self.private_ready {
             warn!("account state does not reconcile to journal; fail-closed");

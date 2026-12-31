@@ -650,6 +650,22 @@ impl StockMm {
         };
         self.dynamic.candles.advance(now / BAR_US);
         self.dynamic_cancel_risk().await;
+        self.dynamic_cycle(now, &config, false).await;
+    }
+
+    /// Account streams can arrive in either order. Only revisit existing
+    /// inventory here. Never launch entries, refresh quotes or run recovery.
+    pub(super) async fn dynamic_fill_tick(&mut self, now: u64) {
+        if let Some(config) = self.config.dynamic.clone()
+            && self.dynamic.recovery.is_none()
+            && self.dynamic.uncertain.is_none()
+            && self.engine.pending_fills.is_empty()
+        {
+            self.dynamic_cycle(now, &config, true).await;
+        }
+    }
+
+    async fn dynamic_cycle(&mut self, now: u64, config: &DynamicConfig, fills_only: bool) {
         if !self.dynamic_actions_ready() {
             return;
         }
@@ -692,11 +708,17 @@ impl StockMm {
         // Manage inventory before refreshing empty slots or launching entries.
         for (slot, pair_id) in self.dynamic.slots.into_iter().enumerate() {
             let Some(pair_id) = pair_id else { continue };
-            self.dynamic_manage(slot, pair_id, now, quote, market, &config)
+            if fills_only && !self.needs_passive_exit(slot, pair_id, now, config, quote) {
+                continue;
+            }
+            self.dynamic_manage(slot, pair_id, now, quote, market, config)
                 .await;
             if self.dynamic.recovery.is_some() {
                 return;
             }
+        }
+        if fills_only {
+            return;
         }
         for (slot, pair_id) in self.dynamic.slots.into_iter().enumerate() {
             let Some(pair_id) = pair_id else { continue };
@@ -711,9 +733,42 @@ impl StockMm {
             }
         }
         if let Some((reference, natr)) = self.dynamic.candles.feature {
-            self.dynamic_quote(now, quote, market, &config, reference, natr)
+            self.dynamic_quote(now, quote, market, config, reference, natr)
                 .await;
         }
+    }
+
+    fn needs_passive_exit(
+        &self,
+        slot: usize,
+        pair_id: u64,
+        now: u64,
+        config: &DynamicConfig,
+        quote: Quote,
+    ) -> bool {
+        let entry = if slot < 3 { Side::Bid } else { Side::Ask };
+        let pair = &self.engine.pairs[&pair_id];
+        let origin = pair.leg(entry);
+        if origin.filled <= pair.leg(opposite(entry)).filled
+            || self.dynamic_order(pair_id, opposite(entry)).is_some()
+            || self.engine.dynamic_stops.contains_key(&pair_id)
+            || now.saturating_sub(pair.created_at_us) >= config.executor_timeout_sec * SECOND_US
+        {
+            return false;
+        }
+        if !same_leg_reported(&self.engine, pair, entry)
+            || !same_leg_reported(&self.engine, pair, opposite(entry))
+        {
+            return false;
+        }
+        let basis = origin.notional / origin.filled;
+        let (touch, direction) = if entry == Side::Bid {
+            (quote.bid, Decimal::ONE)
+        } else {
+            (quote.ask, -Decimal::ONE)
+        };
+        (touch / basis - Decimal::ONE) * direction
+            > -Decimal::from(config.stop_loss_ticks) / Decimal::from(REFERENCE_PRICE)
     }
 
     async fn dynamic_manage(
@@ -1261,5 +1316,90 @@ mod tests {
         assert!(mm.dynamic_order(1, Side::Bid).is_none());
         assert!(!mm.has_dynamic_entry_at(Side::Bid, price));
         assert!(mm.dynamic.pending_cancels.is_empty());
+    }
+
+    #[test]
+    fn fill_trigger_requires_matched_reports_and_respects_stop_timeout_and_existing_exit() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut cfg: Config =
+            toml::from_str(include_str!("../../../us100_dynamic_40.toml.example")).unwrap();
+        cfg.journal_path = folder.path().join("account.jsonl").to_string_lossy().into();
+        let mut mm = StockMm::new(cfg).unwrap();
+        let c = mm.config.dynamic.clone().unwrap();
+        let size = Decimal::new(8, 4);
+        let q = Quote {
+            time: 2,
+            bid: Decimal::from(26100),
+            ask: Decimal::from(26102),
+            bid_limit: Decimal::from(26100),
+            ask_limit: Decimal::from(26102),
+        };
+        let plan = OrderAttempt {
+            pair_id: 1,
+            client_id: 1,
+            side: Side::Bid,
+            quantity: size,
+            limit_price: q.bid,
+            exchange_id: None,
+            phase: OrderPhase::Planned,
+            updated_at_us: 1,
+            reported_filled: Decimal::ZERO,
+        };
+        mm.record(AccountEvent::PairCreated {
+            id: 1,
+            instrument: MARKET.into(),
+            quantity: size,
+            spread_bps: SLOT_BASE,
+            timestamp_us: 1,
+        })
+        .unwrap();
+        mm.record(AccountEvent::OrderPlanned(plan.clone())).unwrap();
+        mm.record(AccountEvent::Fill(super::super::state::Fill {
+            instrument: MARKET.into(),
+            execution_id: "test".into(),
+            exchange_order_id: "10".into(),
+            client_id: Some(1),
+            side: Side::Bid,
+            quantity: size,
+            price: q.bid,
+            fee_quote: Decimal::ZERO,
+            fee_raw: 0,
+            timestamp_us: 2,
+        }))
+        .unwrap();
+        assert!(!mm.needs_passive_exit(0, 1, 2, &c, q));
+        mm.record(AccountEvent::OrderUpdated {
+            client_id: 1,
+            exchange_id: "10".into(),
+            phase: OrderPhase::Filled,
+            cumulative_filled: size,
+            timestamp_us: 3,
+        })
+        .unwrap();
+        assert!(mm.needs_passive_exit(0, 1, 3, &c, q));
+        assert!(!mm.needs_passive_exit(0, 1, 1 + c.executor_timeout_sec * SECOND_US, &c, q));
+        assert!(!mm.needs_passive_exit(
+            0,
+            1,
+            3,
+            &c,
+            Quote {
+                bid: Decimal::from(26000),
+                ..q
+            }
+        ));
+        mm.record(AccountEvent::OrderPlanned(OrderAttempt {
+            client_id: 2,
+            side: Side::Ask,
+            limit_price: q.ask,
+            ..plan
+        }))
+        .unwrap();
+        assert!(!mm.needs_passive_exit(0, 1, 4, &c, q));
+        let replayed = mm.journal.replay().unwrap();
+        assert_eq!(replayed, mm.engine);
+        let restored = DynamicState::restore(&replayed, true).unwrap();
+        assert_eq!(restored.slots[0], Some(1));
+        assert!(restored.restart_at.is_some());
     }
 }

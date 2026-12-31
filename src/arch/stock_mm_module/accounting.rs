@@ -38,7 +38,110 @@ impl Engine {
             .map_or(1, |(id, _)| id.saturating_add(1))
     }
 
-    /// Pure deterministic transition. Call on a candidate clone before journaling.
+    /// Stage only the records read by apply. The full ledger stays untouched
+    /// until durable append succeeds. Keep replay and live validation identical.
+    pub(super) fn record_with(
+        &mut self,
+        event: &AccountEvent,
+        append: impl FnOnce(&AccountEvent) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut staged = Self::default();
+        match event {
+            AccountEvent::Fill(fill) => {
+                let key = fill.key();
+                if self.fills.contains_key(&key) {
+                    // apply checks the complete payload, including fee and identity.
+                    return self.apply(event);
+                }
+                if let Some(id) = fill.client_id
+                    && let Some(order) = self.orders.get(&id)
+                {
+                    staged.orders.insert(id, order.clone());
+                    if let Some(pair) = self.pairs.get(&order.pair_id) {
+                        staged.pairs.insert(pair.id, pair.clone());
+                    }
+                } else {
+                    // Mapping by exchange ID needs the complete order index.
+                    return self.record_full(event, append);
+                }
+            },
+            AccountEvent::OrderUpdated { client_id, .. } => {
+                if !self.pending_fills.is_empty() {
+                    // A single update can resolve fills on multiple pairs.
+                    return self.record_full(event, append);
+                }
+                if let Some(order) = self.orders.get(client_id) {
+                    staged.orders.insert(*client_id, order.clone());
+                }
+            },
+            AccountEvent::OrderPlanned(order) | AccountEvent::DynamicMarketOrderPlanned(order) => {
+                if let Some(pair) = self.pairs.get(&order.pair_id) {
+                    staged.pairs.insert(pair.id, pair.clone());
+                    for id in &pair.leg(order.side).attempts {
+                        staged.orders.insert(*id, self.orders[id].clone());
+                    }
+                }
+                if let Some(previous) = self.orders.get(&order.client_id) {
+                    staged.orders.insert(previous.client_id, previous.clone());
+                }
+            },
+            AccountEvent::PairCreated { .. } => {
+                // IDs must increase strictly. Only the last key is needed.
+                if let Some((&id, pair)) = self.pairs.last_key_value() {
+                    staged.pairs.insert(id, pair.clone());
+                }
+            },
+            AccountEvent::DynamicStop { pair_id, .. }
+            | AccountEvent::DynamicRecoveryComplete { pair_id } => {
+                if let Some(pair) = self.pairs.get(pair_id) {
+                    staged.pairs.insert(*pair_id, pair.clone());
+                }
+                if let Some(stop) = self.dynamic_stops.get(pair_id) {
+                    staged.dynamic_stops.insert(*pair_id, *stop);
+                }
+                staged.dynamic_recovered_through = self.dynamic_recovered_through;
+                let before = staged.clone();
+                staged.apply(event)?;
+                if staged != before {
+                    append(event)?;
+                    self.dynamic_stops.extend(staged.dynamic_stops);
+                    self.dynamic_recovered_through = staged.dynamic_recovered_through;
+                }
+                return Ok(());
+            },
+            AccountEvent::BaselinePosition { .. } => return self.record_full(event, append),
+        }
+        staged.apply(event)?;
+        if let AccountEvent::OrderUpdated { client_id, .. } = event
+            && staged.orders.get(client_id) == self.orders.get(client_id)
+        {
+            return Ok(());
+        }
+        append(event)?;
+        // extend uses point inserts. BTreeMap::append can walk the entire history.
+        self.pairs.extend(staged.pairs);
+        self.orders.extend(staged.orders);
+        self.fills.extend(staged.fills);
+        self.dynamic_market_orders
+            .extend(staged.dynamic_market_orders);
+        Ok(())
+    }
+
+    fn record_full(
+        &mut self,
+        event: &AccountEvent,
+        append: impl FnOnce(&AccountEvent) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut candidate = self.clone();
+        candidate.apply(event)?;
+        if candidate != *self {
+            append(event)?;
+            *self = candidate;
+        }
+        Ok(())
+    }
+
+    /// Deterministic transition used by journal replay and staged live updates.
     pub fn apply(&mut self, event: &AccountEvent) -> Result<(), String> {
         match event {
             AccountEvent::BaselinePosition {
@@ -649,5 +752,158 @@ mod tests {
             }))
             .unwrap();
         assert!(engine.pair_requires_recovery(123));
+    }
+
+    #[test]
+    fn staged_changes_match_replay_and_survive_append_failure() {
+        let mut live = Engine::default();
+        let mut replay = Engine::default();
+        let plan = order(1, Side::Bid, 100);
+        let mut unknown = fill(1, Side::Bid, "late", 100);
+        if let AccountEvent::Fill(f) = &mut unknown {
+            f.client_id = None;
+            f.quantity = Decimal::ONE;
+        }
+        let mut part = fill(1, Side::Bid, "known", 100);
+        if let AccountEvent::Fill(f) = &mut part {
+            f.quantity = Decimal::ONE;
+        }
+        let update = AccountEvent::OrderUpdated {
+            client_id: 1,
+            exchange_id: "ex-1".into(),
+            phase: OrderPhase::Filled,
+            cumulative_filled: Decimal::from(2),
+            timestamp_us: 4,
+        };
+        let stop = AccountEvent::DynamicStop {
+            pair_id: 123,
+            retry_after_us: 0,
+        };
+        for event in [
+            AccountEvent::PairCreated {
+                id: 123,
+                instrument: "@110".into(),
+                quantity: Decimal::from(2),
+                spread_bps: 2,
+                timestamp_us: 1,
+            },
+            AccountEvent::OrderPlanned(plan.clone()),
+            unknown,
+            part.clone(),
+            part.clone(),
+            update.clone(),
+            update,
+            stop.clone(),
+            stop,
+            AccountEvent::DynamicMarketOrderPlanned(order(2, Side::Ask, 99)),
+            fill(2, Side::Ask, "closed", 99),
+            AccountEvent::DynamicRecoveryComplete { pair_id: 123 },
+        ] {
+            let previous = replay.clone();
+            replay.apply(&event).unwrap();
+            let changed = previous != replay;
+            let failed = live.record_with(&event, |_| Err("disk unavailable".into()));
+            assert_eq!(failed.is_err(), changed);
+            assert_eq!(live, previous);
+            let mut wrote = false;
+            live.record_with(&event, |_| {
+                wrote = true;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(wrote, changed);
+            assert_eq!(live, replay);
+        }
+        for invalid in [
+            AccountEvent::OrderPlanned(plan),
+            fill(1, Side::Bid, "known", 101),
+            fill(1, Side::Bid, "overfill", 100),
+            AccountEvent::DynamicRecoveryComplete { pair_id: 122 },
+        ] {
+            assert!(
+                live.record_with(&invalid, |_| panic!("invalid append"))
+                    .is_err()
+            );
+            assert_eq!(live, replay);
+        }
+    }
+
+    #[test]
+    #[ignore = "offline journal parity and scale test, requires MM_TEST_JOURNAL"]
+    fn historical_ledger_parity_and_scale() {
+        use std::{io::BufRead, time::Instant};
+        let file = std::fs::File::open(std::env::var("MM_TEST_JOURNAL").unwrap()).unwrap();
+        let mut ledger = Engine::default();
+        let mut replay = Engine::default();
+        let mut count = 0;
+        let mut recent = std::collections::VecDeque::new();
+        for line in std::io::BufReader::new(file).lines() {
+            let event: AccountEvent = serde_json::from_str(&line.unwrap()).unwrap();
+            if matches!(event, AccountEvent::Fill(_)) {
+                recent.push_back(event.clone());
+                if recent.len() > 100 {
+                    recent.pop_front();
+                }
+            }
+            ledger.record_with(&event, |_| Ok(())).unwrap();
+            replay.apply(&event).unwrap();
+            count += 1;
+        }
+        assert!(ledger == replay);
+        assert_eq!(recent.len(), 100);
+        eprintln!(
+            "equal after {count} events and {} orders",
+            ledger.orders.len()
+        );
+        drop(replay);
+        let start = Instant::now();
+        for e in &recent {
+            ledger
+                .record_full(e, |_| panic!("duplicate write"))
+                .unwrap();
+        }
+        eprintln!("old 100 duplicates {:?}", start.elapsed());
+        for n in [200_000, 500_000, 1_000_000] {
+            while ledger.orders.len() < n {
+                let id = ledger.next_pair_id();
+                let client = ledger.next_client_order_id();
+                ledger
+                    .apply(&AccountEvent::PairCreated {
+                        id,
+                        instrument: "@181".into(),
+                        quantity: Decimal::from(2),
+                        spread_bps: 1000,
+                        timestamp_us: id,
+                    })
+                    .unwrap();
+                let mut extra = order(client, Side::Bid, 100);
+                extra.pair_id = id;
+                ledger.apply(&AccountEvent::OrderPlanned(extra)).unwrap();
+                ledger
+                    .apply(&AccountEvent::OrderUpdated {
+                        client_id: client,
+                        exchange_id: format!("extra-{client}"),
+                        phase: OrderPhase::Canceled,
+                        cumulative_filled: Decimal::ZERO,
+                        timestamp_us: id,
+                    })
+                    .unwrap();
+            }
+            let start = Instant::now();
+            for _ in 0..100 {
+                for e in &recent {
+                    ledger
+                        .record_with(e, |_| panic!("duplicate write"))
+                        .unwrap();
+                }
+            }
+            let batch = start.elapsed() / 100;
+            let start = Instant::now();
+            std::hint::black_box(ledger.reconciliation_complete());
+            eprintln!(
+                "{n} orders, 100 duplicates {batch:?}, full check {:?}",
+                start.elapsed()
+            );
+        }
     }
 }
